@@ -76,7 +76,10 @@ def build_observations(spark, lake, dates):
         (F.col("arrival_delay") - F.col("from_delay")).alias("delay_added"),
         (F.col("arrival_seconds") - F.col("from_seconds")).alias("scheduled_seconds"),
         (F.unix_timestamp("arrival_time") - F.unix_timestamp("from_time")).alias("actual_seconds"),
-        F.when((F.col("from_method") == "passed_report") & (F.col("method") == "passed_report"), "both_passed")
+        # Arriving at the next stop before the previous one is impossible: keep the row for
+        # inspection but leave it out of segment_delay.
+        F.when(F.unix_timestamp("arrival_time") < F.unix_timestamp("from_time"), "implausible")
+        .when((F.col("from_method") == "passed_report") & (F.col("method") == "passed_report"), "both_passed")
         .otherwise("predicted").alias("quality"),
     )
 
@@ -127,6 +130,7 @@ def build_segment_delay(spark, lake):
                min(start_date) AS first_service_date,
                max(start_date) AS last_service_date
         FROM wtb_segment_observations
+        WHERE quality != 'implausible'
         GROUP BY GROUPING SETS (
             (route_id, direction_id, from_stop_id, to_stop_id, day_type, hour),
             (route_id, direction_id, from_stop_id, to_stop_id, day_type),

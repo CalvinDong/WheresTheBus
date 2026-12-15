@@ -201,6 +201,22 @@ passing (`passed_report`) is rare. Otherwise the arrival is the last prediction 
 the stop disappeared while the trip was still in the feed (`last_prediction`). Stops
 still ahead of the bus, and trips that left the feed entirely, are excluded.
 
+Real-feed quirks handled when inferring arrivals (found in real TfNSW data; the raw
+`stop_time_updates` table keeps every report as received):
+
+| Quirk | Rule |
+|---|---|
+| Stops flagged `NO_DATA` (about 19% of stop updates) | Ignored, like `SKIPPED` |
+| A trip whose stops all have delay 0 in a snapshot: a schedule placeholder, mostly before the trip starts (exact 0 is ~60x more common than ±1) | That snapshot's reports for the trip are ignored |
+| First stop with arrival time 0 (1970) | Times ≤ 0 are ignored; the departure time and delay are used |
+| Many stops vanish at once (a prediction reset), some still predicted far ahead | `last_prediction` only if the last prediction was within 180 s of its report |
+| One snapshot puts a stop in the past, later ones predict it again | `passed_report` only if it is the stop's newest report |
+| Reaching the next stop before the previous one | Gold marks the observation `implausible` and leaves it out of `segment_delay` |
+
+Because of the placeholder rule, a trip's first stretch is often unmeasured: before
+departure every stop is a delay-0 placeholder, and real first stops leave the feed as
+soon as the bus departs.
+
 Crash safety: every step can be retried after a crash at any point. Bronze loads
 payloads for any registered snapshot that lacks one (not just this run's), Silver
 deletes a chunk's partial rows before re-appending, and `trip_stop_arrivals` recounts
@@ -214,7 +230,7 @@ Static bundles with nested operator ZIPs are rejected.
 
 | Table | One row per | Notes |
 |---|---|---|
-| `gold/segment_observations` | trip × service date × stretch | Consecutive stops from `inferred_arrivals()`: delay at each end, `delay_added`, scheduled vs actual seconds, `hour` (Sydney time of the scheduled departure), `day_type` (from the service date), `quality` (`both_passed` or `predicted`). Partitioned by `start_date` |
+| `gold/segment_observations` | trip × service date × stretch | Consecutive stops from `inferred_arrivals()`: delay at each end, `delay_added`, scheduled vs actual seconds, `hour` (Sydney time of the scheduled departure), `day_type` (from the service date), `quality` (`both_passed`, `predicted`, or `implausible`, which is excluded from `segment_delay`). Partitioned by `start_date` |
 | `gold/segment_delay` | route × direction × stretch × day type × hour | `samples`, `trips`, median / p90 / mean `delay_added`, median scheduled and actual seconds, `share_adding_over_60s`, `samples_both_passed`. `GROUPING SETS` add all-hours rows (`hour` null) and all-days rows (`day_type = 'all'`) |
 | `gold/segment_geometry` | route × direction × stretch (per timetable version) | Road path cut from the stretch's most common shape between the stops' `shape_dist_traveled`, as `[lon, lat]` pairs; `length_m`; stop names. Straight line if the feed has no distances |
 

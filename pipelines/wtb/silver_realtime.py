@@ -148,11 +148,34 @@ ARRIVAL_KEYS = ("trip_id", "start_date", "stop_sequence")
 REPORT_WINDOW_DAYS = 2  # a trip-stop's reports all fall within this many days of each other
 
 
+IGNORED_STOP_RELATIONSHIPS = ("SKIPPED", "NO_DATA")  # NO_DATA = no realtime prediction for this stop
+MAX_LAST_PREDICTION_LEAD = 180  # seconds; see inferred_arrivals
+
+
 def arrival_reports(updates):
-    """Stop-level reports that can describe an arrival (no skipped stops, no trip-only rows)."""
-    return (updates
-            .filter(F.col("stop_sequence").isNotNull() & F.col("trip_id").isNotNull())
-            .filter(F.coalesce(F.col("stop_schedule_relationship"), F.lit("SCHEDULED")) != "SKIPPED"))
+    """Stop-level reports that carry a real-time estimate, with event_time and delay.
+
+    Real TfNSW feeds also contain reports that only restate the timetable:
+      * stops flagged NO_DATA (or SKIPPED, which never get an arrival);
+      * trips where every stop has delay 0 in a snapshot: schedule placeholders,
+        mostly for trips that have not started (exact 0 is ~60x more common than +-1);
+      * an arrival time of 0 (1970) on the first stop: use its departure instead.
+    stop_time_updates keeps all of them as received; only arrival inference skips them.
+    """
+    realtime = (F.coalesce("arrival_delay", "departure_delay", F.lit(0)) != 0).cast("int")
+    valid = lambda column: F.when(F.col(column) > 0, F.col(column))
+    stop_rows = updates.filter(F.col("stop_sequence").isNotNull() & F.col("trip_id").isNotNull())
+    return (stop_rows
+            .withColumn("_trip_has_realtime", F.max(realtime).over(Window.partitionBy("snapshot_id", "trip_id")))
+            .filter((F.col("_trip_has_realtime") == 1)
+                    & ~F.coalesce(F.col("stop_schedule_relationship"), F.lit("SCHEDULED"))
+                    .isin(*IGNORED_STOP_RELATIONSHIPS))
+            .drop("_trip_has_realtime")
+            .withColumn("event_time", F.coalesce(valid("arrival_time"), valid("departure_time")))
+            .withColumn("delay", F.when(valid("arrival_time").isNotNull(),
+                                        F.coalesce("arrival_delay", "departure_delay"))
+                        .otherwise(F.col("departure_delay")))
+            .filter(F.col("event_time").isNotNull()))
 
 
 def recount_reports(spark, lake, batch, updates):
@@ -184,10 +207,7 @@ def update_arrivals(spark, lake, updates):
     """
     from delta.tables import DeltaTable
 
-    event_time = F.coalesce("arrival_time", "departure_time")
     rows = (arrival_reports(updates)
-            .withColumn("event_time", event_time)
-            .withColumn("delay", F.coalesce("arrival_delay", "departure_delay"))
             .withColumn("passed", F.col("event_time") <= F.unix_timestamp("feed_timestamp")))
     report = F.struct("feed_timestamp", "event_time", "delay", "snapshot_id")
     passed = F.when(F.col("passed"), report)
@@ -237,19 +257,31 @@ def inferred_arrivals(spark, lake):
 
     TfNSW drops a stop from the feed once the bus passes it, so a report made after
     passing is rare (caught only if a poll lands in that brief window). Methods:
-      passed_report    newest report made at or after the reported arrival time
+      passed_report    newest report made at or after the reported arrival time, if no
+                       later report went back to predicting the stop
       last_prediction  otherwise, the last prediction before the stop disappeared from
-                       the feed while the trip was still reported (so it was passed)
+                       the feed while the trip was still reported (so it was passed),
+                       if that prediction was within MAX_LAST_PREDICTION_LEAD seconds
+                       of the report itself
     Stops still ahead of the bus, or trips that left the feed entirely, are excluded.
     """
     arrivals = read(spark, lake.table("silver", "trip_stop_arrivals"))
     trip = Window.partitionBy("trip_id", "start_date")
-    dropped = F.col("last_reported") < F.max("last_reported").over(trip)
+    # A stop that dropped out while its trip carried on was passed, but only if its last
+    # prediction said the bus was about to arrive. Real feeds sometimes drop many stops
+    # at once (a prediction reset), including stops still predicted many minutes ahead.
+    dropped = ((F.col("last_reported") < F.max("last_reported").over(trip))
+               & (F.unix_timestamp("last_report_time")
+                  <= F.unix_timestamp("last_reported") + MAX_LAST_PREDICTION_LEAD))
+    # A passed report counts only if it is the stop's newest report: real feeds sometimes
+    # emit one snapshot that puts a stop in the past, then go back to predicting it.
+    passed = F.col("observed_time").isNotNull() & (F.col("observed_in_feed_at") == F.col("last_reported"))
     return (arrivals
-            .withColumn("method", F.when(F.col("observed_time").isNotNull(), "passed_report")
+            .withColumn("method", F.when(passed, "passed_report")
                         .when(dropped, "last_prediction"))
             .filter(F.col("method").isNotNull())
-            .withColumn("arrival_time", F.coalesce("observed_time", "last_report_time"))
+            .withColumn("arrival_time", F.when(F.col("method") == "passed_report", F.col("observed_time"))
+                        .otherwise(F.col("last_report_time")))
             .withColumn("arrival_delay", F.when(F.col("method") == "passed_report", F.col("observed_delay"))
                         .otherwise(F.col("last_report_delay")))
             .select("trip_id", "start_date", "route_id", "stop_sequence", "stop_id",

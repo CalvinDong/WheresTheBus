@@ -24,7 +24,7 @@ from wtb.spark import get_spark  # noqa: E402
 SYDNEY = ZoneInfo("Australia/Sydney")
 WED, SAT = date(2026, 12, 16), date(2026, 12, 19)
 STOPS = "ABCD"
-STOP_DIST = {"A": 0, "B": 250, "C": 480, "D": 600}  # metres along shape S1
+STOP_DIST = {"A": 0, "B": 250, "C": 480, "D": 600, "E": 700}  # metres along shapes S1/S2
 lon_at = lambda dist: round(151.2 + dist / 100000, 6)
 
 
@@ -45,24 +45,24 @@ class FixedSession:
         yield self.payload
 
 
-def gtfs(trips, with_dist=True, minutes_apart=5):
-    """trips: {trip_id: (first stop minute after service-day origin, shape_id)} over stops A-D."""
+def gtfs(trips, with_dist=True, minutes_apart=5, stops=STOPS):
+    """trips: {trip_id: (first stop minute after service-day origin, shape_id)} over `stops`."""
     times = ["trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled"]
     for trip_id, (start, _) in trips.items():
-        for i, stop in enumerate(STOPS):
+        for i, stop in enumerate(stops):
             m = start + i * minutes_apart
             hhmm = f"{m // 60:02d}:{m % 60:02d}:00"
             times.append(f"{trip_id},{hhmm},{hhmm},{stop},{i + 1},{STOP_DIST[stop] if with_dist else ''}")
     shapes = ["shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled"]
     for shape_id, lat in (("S1", -33.8), ("S2", -33.9)):
-        for i, dist in enumerate(range(0, 700, 100)):
+        for i, dist in enumerate(range(0, 800, 100)):
             shapes.append(f"{shape_id},{lat},{lon_at(dist)},{i + 1},{dist if with_dist else ''}")
     tables = {
         "routes.txt": "route_id,route_short_name,route_type\nR1,100,700\n",
         "trips.txt": "route_id,service_id,trip_id,direction_id,shape_id\n"
                      + "".join(f"R1,ALL,{t},0,{shape}\n" for t, (_, shape) in trips.items()),
         "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\n"
-                     + "".join(f"{s},Stop {s},-33.8,{lon_at(STOP_DIST[s])}\n" for s in STOPS),
+                     + "".join(f"{s},Stop {s},-33.8,{lon_at(STOP_DIST[s])}\n" for s in stops),
         "stop_times.txt": "\n".join(times) + "\n",
         "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
                         "ALL,1,1,1,1,1,1,1,20261201,20270131\n",
@@ -152,6 +152,18 @@ class GoldTests(unittest.TestCase):
         self.run_all()
         self.assertEqual(set(seg for _, _, seg in self.observations()), {"AB"})  # no B->D jump
 
+    def test_arriving_before_the_previous_stop_is_flagged_and_left_out_of_segment_delay(self):
+        self.land("static", gtfs({"t1": (8 * 60, "S1"), "t2": (8 * 60 + 10, "S1")}))
+        # t1 reaches B 100 s before it reached A (500 s late at A, 100 s early at B): impossible.
+        self.land("realtime", passed_feed(WED, {"t1": (8 * 60, {"A": 500, "B": -100, "C": -90}),
+                                                "t2": (8 * 60 + 10, {"A": 0, "B": 20, "C": 30})}))
+        self.run_all()
+        obs = self.observations()
+        self.assertEqual(obs[("t1", WED, "AB")].quality, "implausible")
+        self.assertEqual(obs[("t1", WED, "BC")].quality, "both_passed")
+        ab = self.table("segment_delay").filter("from_stop_id = 'A' AND day_type = 'all' AND hour IS NULL").first()
+        self.assertEqual((ab.samples, ab.median_delay_added), (1, 20))  # t2 only
+
     def test_segment_delay_statistics_and_rollups(self):
         hour8 = {f"m{i}": (8 * 60 + i, added) for i, added in enumerate([10, 20, 30, 40, 100])}
         hour9 = {"n0": (9 * 60, 50)}
@@ -239,8 +251,11 @@ class GoldTests(unittest.TestCase):
         self.assertEqual(picked, {date(2020, 1, 1): oldest, date(2030, 1, 1): newest})
 
     def test_synthetic_peak_hotspot_shows_in_peak_hours_only_and_on_the_map(self):
+        # Five stops: the first stretch is often unmeasurable (before departure every stop is
+        # a delay-0 placeholder, as in real feeds) and the last stop is never confirmed, so
+        # C->D is the non-hotspot stretch that is reliably measured.
         static = self.land("static", gtfs({"t1": (8 * 60, "S1"), "t2": (8 * 60 + 30, "S1"),
-                                           "t7": (12 * 60, "S1")}))
+                                           "t7": (12 * 60, "S1")}, stops="ABCDE"))
         hotspot = {"route_id": "R1", "from_stop_id": "B", "to_stop_id": "C", "extra_seconds": 300,
                    "peak_only": True}
         run = synthetic.generate(static / "feed.zip", self.root / "synthetic", WED, ["100"], time(7, 45),
@@ -250,7 +265,7 @@ class GoldTests(unittest.TestCase):
                 self.table("segment_delay").filter("day_type = 'weekday' AND hour IS NOT NULL").collect()}
         self.assertGreaterEqual(rows[(8, "BC")], 240)
         self.assertLess(abs(rows[(12, "BC")]), 60)  # 12:05 is off-peak
-        self.assertLess(abs(rows[(8, "AB")]), 60)
+        self.assertLess(abs(rows[(8, "CD")]), 60)
         self.assertEqual(max(rows, key=rows.get), (8, "BC"))
 
         collection = gold.geojson(self.spark, self.lake, "100", day_type="weekday", hour=8)

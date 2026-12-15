@@ -298,6 +298,73 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual((a.method, a.arrival_time.timestamp(), a.arrival_delay, a.report_count),
                          ("last_prediction", 1110, 30, 2))
 
+    def test_real_feed_quirks_are_not_mistaken_for_arrivals(self):
+        """Patterns seen in real TfNSW data (trip 2798322 on 2026-12-15), scaled down.
+
+        Stops 1-6 are scheduled at 10000, 10300, 10500, 10900, 11200, 11500 and the bus
+        runs 600 s late throughout."""
+        def feed(ts, stops):
+            message = rt.FeedMessage()
+            message.header.gtfs_realtime_version = "2.0"
+            message.header.timestamp = ts
+            update = message.entity.add(id="t1").trip_update
+            update.trip.trip_id, update.trip.route_id, update.trip.start_date = "t1", "R1", "20261216"
+            for seq, arr_time, delay, departure, no_data in stops:
+                stu = update.stop_time_update.add(stop_sequence=seq, stop_id=f"S{seq}")
+                stu.arrival.time, stu.arrival.delay = arr_time, delay
+                if departure is not None:
+                    stu.departure.time, stu.departure.delay = departure
+                if no_data:
+                    stu.schedule_relationship = rt.TripUpdate.StopTimeUpdate.NO_DATA
+            return message.SerializeToString()
+
+        late = lambda seq, at: (seq, at, 600, None, False)
+        no_data = (5, 11200, 0, None, True)  # no prediction for stop 5, ever
+        first_stop = (1, 0, 0, (10600, 600), False)  # arrival time 0 (1970), delay 0; departure is real
+        for payload in [
+            feed(9000, [(1, 10000, 0, None, False), (2, 10300, 0, None, False), (6, 11500, 0, None, False)]),  # placeholder
+            feed(10500, [first_stop, late(2, 10900), late(3, 11100), late(4, 11500), no_data, late(6, 12100)]),
+            feed(10700, [first_stop, late(2, 10900), late(3, 11100), late(4, 11500), no_data, late(6, 12100)]),
+            feed(10950, [late(2, 10900), late(3, 11100), late(4, 11500), no_data, late(6, 12100)]),
+            feed(11010, [no_data, late(6, 12100)]),  # stops 2-4 all vanish at once: a reset
+            feed(11070, [(6, 11500, 0, None, False)]),  # placeholder again
+            feed(11100, [no_data, (6, 12150, 650, None, False)]),
+            feed(11600, [(6, 11500, 0, None, False)]),  # placeholder timed in the past
+        ]:
+            self.land("realtime", payload)
+        self.run_all()
+
+        inferred = {r.stop_sequence: r for r in silver_realtime.inferred_arrivals(self.spark, self.lake).collect()}
+        self.assertEqual(set(inferred), {1, 2, 3})
+        # Stop 1: its departure (600 s late), not the 1970 arrival or a 0 delay.
+        self.assertEqual((inferred[1].method, inferred[1].arrival_time.timestamp(), inferred[1].arrival_delay),
+                         ("passed_report", 10600, 600))
+        self.assertEqual((inferred[2].method, inferred[2].arrival_delay), ("passed_report", 600))
+        # Stop 3 vanished 150 s before its predicted arrival: plausible. Stop 4 vanished in
+        # the same reset while predicted 550 s ahead, so it is not treated as passed.
+        self.assertEqual((inferred[3].method, inferred[3].arrival_time.timestamp()), ("last_prediction", 11100))
+        rows = {r.stop_sequence: r for r in self.table("silver", "trip_stop_arrivals").collect()}
+        self.assertNotIn(5, rows)  # NO_DATA never counts as a report
+        # Stop 6: placeholders (delay 0) are ignored, even the one timed in the past.
+        self.assertIsNone(rows[6].observed_time)
+        self.assertEqual((rows[6].report_count, rows[6].last_report_delay), (5, 650))
+        self.assertEqual(rows[1].report_count, 2)
+
+    def test_a_one_off_passed_report_is_ignored_when_the_stop_is_predicted_again(self):
+        # Seen in real data (trip 2305887): one snapshot puts the stop in the past, the
+        # next goes back to predicting it, so the bus had not actually passed.
+        for payload in [
+            trip_feed(1000, {"t1": [(1, "A", 1100, 250), (2, "B", 1400, 260)]}),
+            trip_feed(1060, {"t1": [(1, "A", 1050, -100), (2, "B", 1400, 260)]}),  # glitch: A "passed"
+            trip_feed(1120, {"t1": [(1, "A", 1140, 290), (2, "B", 1430, 290)]}),
+            trip_feed(1180, {"t1": [(2, "B", 1440, 300)]}),  # A gone: passed for real
+        ]:
+            self.land("realtime", payload)
+        self.run_all()
+        self.assertEqual(self.arrivals()[("t1", 1)].observed_delay, -100)  # Silver keeps what the feed said
+        a = {r.stop_sequence: r for r in silver_realtime.inferred_arrivals(self.spark, self.lake).collect()}[1]
+        self.assertEqual((a.method, a.arrival_time.timestamp(), a.arrival_delay), ("last_prediction", 1140, 290))
+
     def test_vehicle_positions_are_decoded(self):
         feed = rt.FeedMessage()
         feed.header.gtfs_realtime_version = "2.0"
