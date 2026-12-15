@@ -4,15 +4,22 @@ import {
   Map as MapLibreMap,
   NavigationControl,
   Popup,
+  setWorkerUrl,
 } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { useEffect, useRef } from "react";
+// MapLibre looks for its worker next to its own module, which is wrong once Vite has
+// pre-bundled it (dev) or bundled it (build). Importing the file with ?url makes Vite
+// serve it in dev and emit it in the build, and gives us its real address.
+import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
+import { useEffect, useRef, useState } from "react";
 import { bandFor, formatDelay } from "../delay";
 import type { StretchCollection, StretchFeature } from "../types";
 
 // Free vector basemap, no API key: https://openfreemap.org
 const BASEMAP = "https://tiles.openfreemap.org/styles/positron";
 const SYDNEY: [number, number] = [151.2093, -33.8688];
+
+setWorkerUrl(maplibreWorkerUrl); // must run before the first map is created
 const EMPTY: StretchCollection = { type: "FeatureCollection", features: [] };
 
 interface Props {
@@ -54,11 +61,14 @@ export default function DelayMap({ segments, focus }: Props) {
   const map = useRef<MapLibreMap | null>(null);
   const ready = useRef(false);
   const pending = useRef<() => void>(() => {});
+  const [mapError, setMapError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!container.current) return;
     const m = new MapLibreMap({ container: container.current, style: BASEMAP, center: SYDNEY, zoom: 10 });
     m.addControl(new NavigationControl(), "top-right");
+    // Style, tile or worker failures otherwise leave a silent blank map.
+    m.on("error", (e) => setMapError(e.error?.message ?? "Unknown map error"));
     m.on("load", () => {
       m.addSource("stretches", { type: "geojson", data: EMPTY });
       m.addLayer({
@@ -97,5 +107,15 @@ export default function DelayMap({ segments, focus }: Props) {
     else pending.current = draw;
   }, [segments, focus]);
 
-  return <div ref={container} className="map" data-testid="delay-map" />;
+  return (
+    <>
+      <div ref={container} className="map" data-testid="delay-map" />
+      {mapError && (
+        <div role="alert" className="map-error">
+          Map problem: {mapError}
+          <button aria-label="Dismiss map error" onClick={() => setMapError(null)}>×</button>
+        </div>
+      )}
+    </>
+  );
 }
