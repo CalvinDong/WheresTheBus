@@ -3,7 +3,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
-using Microsoft.Extensions.DependencyInjection;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Logging.Abstractions;
 using WheresTheBus.Api.Data;
 
 namespace WheresTheBus.Api.Tests;
@@ -30,23 +32,21 @@ public sealed class ApiTests : IDisposable
                                     ('data_to', '2026-12-16'), ('observations', '1234'), ('routes', '3'),
                                     ('stretches', '3');
             INSERT INTO routes VALUES ('R1', '100', 'City to Beach', 700), ('R2', '200', NULL, 700),
-                                      ('R3', '300', 'No shapes yet', 700);
+                                      ('R3', '300', 'No shapes yet', 700), ('R4', '400', 'Not measured yet', 700);
             INSERT INTO segment_geometry VALUES
                 ('R1', 0, 'A', 'B', 'Stop A', 'Stop B', '[[151.2,-33.8],[151.201,-33.8]]', 120.0),
                 ('R1', 0, 'B', 'C', 'Stop B', 'Stop C', '[[151.201,-33.8],[151.203,-33.801]]', 240.0),
-                ('R2', 1, 'X', 'Y', 'Stop X', 'Stop Y', '[[151.1,-33.9],[151.11,-33.9]]', NULL);
+                ('R2', 1, 'X', 'Y', 'Stop X', 'Stop Y', '[[151.1,-33.9],[151.11,-33.9]]', NULL),
+                ('R4', 0, 'P', 'Q', 'Stop P', 'Stop Q', '[[151.3,-33.7],[151.31,-33.7]]', 90.0);
             INSERT INTO segment_delay VALUES
                 ('R1', 0, 'A', 'B', 'all', NULL, 10, 9, 20, 45, 22.5, 60, 80, 0.1, 4, '2026-12-15', '2026-12-16'),
                 ('R1', 0, 'B', 'C', 'all', NULL, 2, 2, 300, 320, 310, 120, 420, 1.0, 0, '2026-12-16', '2026-12-16'),
                 ('R1', 0, 'A', 'B', 'weekday', 8, 5, 5, 90, 130, 95, 60, 150, 0.6, 1, '2026-12-16', '2026-12-16'),
                 ('R2', 1, 'X', 'Y', 'all', NULL, 4, 4, 150, 200, 160, 90, 240, 0.75, 4, '2026-12-15', '2026-12-15');
             """);
+        // The app's own wiring (EF Core store, read-only SQLite), pointed at this test's database.
         _factory = new WebApplicationFactory<Program>()
-            .WithWebHostBuilder(host => host.ConfigureServices(services =>
-            {
-                // The real SQLite store, pointed at this test's database.
-                services.AddSingleton<IDelayStore>(new SqliteDelayStore(_database));
-            }));
+            .WithWebHostBuilder(host => host.UseSetting("Serving:DatabasePath", _database));
     }
 
     public void Dispose()
@@ -66,11 +66,13 @@ public sealed class ApiTests : IDisposable
     public async Task Routes_list_only_routes_with_geometry_and_their_worst_well_sampled_stretch()
     {
         var routes = await Get<List<RouteSummary>>("/api/routes");
-        Assert.Equal(["R1", "R2"], routes.Select(r => r.RouteId));  // R3 has no stretches to draw
+        Assert.Equal(["R1", "R2", "R4"], routes.Select(r => r.RouteId));  // R3 has no stretches to draw
         var r1 = routes[0];
         Assert.Equal(("100", "City to Beach", 2L, 12L), (r1.ShortName, r1.LongName, r1.Stretches, r1.Samples));
         Assert.Equal(20, r1.WorstMedianDelayAdded);  // B->C (+300 s) has only 2 samples, so it is not "worst"
         Assert.Equal(150, routes[1].WorstMedianDelayAdded);
+        // Drawn but never measured (most real routes, early on): zero samples, no worst stretch.
+        Assert.Equal((1L, 0L, (double?)null), (routes[2].Stretches, routes[2].Samples, routes[2].WorstMedianDelayAdded));
     }
 
     [Fact]
@@ -156,13 +158,50 @@ public sealed class ApiTests : IDisposable
     }
 
     [Fact]
-    public async Task Missing_export_is_503_with_a_hint()
+    public async Task Missing_export_is_503_with_a_hint_but_no_server_path()
     {
         File.Delete(_database);
         using var client = Client();
         var response = await client.GetAsync("/api/routes");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-        Assert.Contains("run.py export", await response.Content.ReadAsStringAsync());
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("run.py export", body);
+        Assert.DoesNotContain(_directory, body);  // file-system layout stays in the server log
+        Assert.DoesNotContain("serving.db", body);
+    }
+
+    [Theory]
+    [InlineData("R1' OR '1'='1")]
+    [InlineData("R1'; DROP TABLE routes; --")]
+    [InlineData("\" OR 1=1 --")]
+    public async Task Sql_in_a_route_id_is_treated_as_an_unknown_route(string routeId)
+    {
+        using var client = Client();
+        var response = await client.GetAsync($"/api/routes/{Uri.EscapeDataString(routeId)}/segments");
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(["R1", "R2", "R4"], (await Get<List<RouteSummary>>("/api/routes")).Select(r => r.RouteId));  // nothing dropped
+    }
+
+    [Fact]
+    public void Request_values_reach_sqlite_only_as_parameters()
+    {
+        const string payload = "R1' OR '1'='1";
+        var sql = new List<string>();
+        var options = new DbContextOptionsBuilder<ServingDbContext>()
+            .UseSqlite($"Data Source={_database};Mode=ReadOnly;Pooling=False")
+            .LogTo(sql.Add, [RelationalEventId.CommandExecuted])  // parameter values are not logged
+            .Options;
+        using var db = new ServingDbContext(options);
+        var store = new EfDelayStore(db, new ServingDatabase(_database), NullLogger<EfDelayStore>.Instance);
+
+        Assert.Null(store.GetRouteSegments(payload, new DelayFilter("weekday", 8, 3)));
+        store.GetHotspots(new DelayFilter("weekday", 8, 3), 5);
+
+        Assert.NotEmpty(sql);
+        Assert.All(sql, command => Assert.DoesNotContain("OR '1'='1", command));
+        var segments = sql.First(command => command.Contains("segment_geometry"));
+        Assert.Matches(@"""route_id"" = @\w+", segments);  // compared with a parameter, not a literal
+        Assert.Matches(@"""day_type"" = @\w+", segments);
     }
 
     private static string Key(Feature f) => $"{f.Properties.RouteId}:{f.Properties.FromStopId}{f.Properties.ToStopId}";

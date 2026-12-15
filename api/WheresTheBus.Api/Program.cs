@@ -1,11 +1,23 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using WheresTheBus.Api.Data;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // The serving database written by `python pipelines/run.py export`, relative to this project.
-var configuredPath = builder.Configuration["Serving:DatabasePath"] ?? "../../data/serving/wheresthebus.db";
-var databasePath = Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, configuredPath));
-builder.Services.AddSingleton<IDelayStore>(new SqliteDelayStore(databasePath));
+// Resolved when services are built, so configuration (including test overrides) applies.
+builder.Services.AddSingleton(services => new ServingDatabase(Path.GetFullPath(Path.Combine(
+    services.GetRequiredService<IHostEnvironment>().ContentRootPath,
+    services.GetRequiredService<IConfiguration>()["Serving:DatabasePath"] ?? "../../data/serving/wheresthebus.db"))));
+builder.Services.AddDbContext<ServingDbContext>((services, options) => options
+    .UseSqlite(new SqliteConnectionStringBuilder
+    {
+        DataSource = services.GetRequiredService<ServingDatabase>().Path,
+        Mode = SqliteOpenMode.ReadOnly,
+        Pooling = false, // each request opens the current file, so a fresh export is seen at once
+    }.ToString())
+    .UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));
+builder.Services.AddScoped<IDelayStore, EfDelayStore>();
 builder.Services.AddProblemDetails();
 
 var app = builder.Build();
