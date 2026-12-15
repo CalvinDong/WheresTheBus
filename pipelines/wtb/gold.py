@@ -132,9 +132,10 @@ def build_segment_delay(spark, lake):
         FROM wtb_segment_observations
         WHERE quality != 'implausible'
         GROUP BY GROUPING SETS (
-            (route_id, direction_id, from_stop_id, to_stop_id, day_type, hour),
-            (route_id, direction_id, from_stop_id, to_stop_id, day_type),
-            (route_id, direction_id, from_stop_id, to_stop_id)
+            (route_id, direction_id, from_stop_id, to_stop_id, day_type, hour),  -- day type at an hour
+            (route_id, direction_id, from_stop_id, to_stop_id, day_type),        -- day type, all hours
+            (route_id, direction_id, from_stop_id, to_stop_id, hour),            -- all days at an hour
+            (route_id, direction_id, from_stop_id, to_stop_id)                   -- all days, all hours
         )""")
 
 

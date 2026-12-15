@@ -174,7 +174,8 @@ class GoldTests(unittest.TestCase):
         self.run_all()
         rows = {(r.day_type, r.hour): r for r in self.table("segment_delay")
                 .filter("from_stop_id = 'B' AND to_stop_id = 'C'").collect()}
-        self.assertEqual(set(rows), {("weekday", 8), ("weekday", 9), ("weekday", None), ("all", None)})
+        self.assertEqual(set(rows), {("weekday", 8), ("weekday", 9), ("weekday", None),
+                                     ("all", 8), ("all", 9), ("all", None)})
         h8 = rows[("weekday", 8)]
         self.assertEqual((h8.samples, h8.trips, h8.median_delay_added, h8.p90_delay_added), (5, 5, 30, 100))
         self.assertAlmostEqual(h8.mean_delay_added, 40)
@@ -187,6 +188,21 @@ class GoldTests(unittest.TestCase):
         self.assertEqual(rows[("weekday", 9)].median_delay_added, 50)
         ab = self.table("segment_delay").filter("from_stop_id = 'A' AND hour IS NULL AND day_type = 'all'").first()
         self.assertEqual((ab.samples, ab.median_delay_added, ab.share_adding_over_60s), (6, 0, 0))
+
+    def test_all_days_at_an_hour_combines_day_types_for_that_hour_only(self):
+        # B->C adds 100 s on a Wednesday 8am trip, 20 s on a Saturday 8am trip, 500 s at 9am Saturday.
+        self.land("static", gtfs({"w8": (8 * 60, "S1"), "s8": (8 * 60, "S1"), "s9": (9 * 60, "S1")}))
+        self.land("realtime", passed_feed(WED, {"w8": (8 * 60, {"A": 0, "B": 0, "C": 100})}))
+        self.land("realtime", passed_feed(SAT, {"s8": (8 * 60, {"A": 0, "B": 0, "C": 20}),
+                                                "s9": (9 * 60, {"A": 0, "B": 0, "C": 500})}))
+        self.run_all()
+        rows = {(r.day_type, r.hour): (r.samples, r.median_delay_added) for r in self.table("segment_delay")
+                .filter("from_stop_id = 'B' AND to_stop_id = 'C'").collect()}
+        self.assertEqual(rows[("all", 8)], (2, 20))  # Wednesday and Saturday at 8am, not 9am
+        self.assertEqual(rows[("all", 9)], (1, 500))
+        self.assertEqual((rows[("weekday", 8)], rows[("saturday", 8)]), ((1, 100), (1, 20)))
+        self.assertEqual(rows[("all", None)][0], 3)
+        self.assertNotIn(("weekday", 9), rows)  # no weekday 9am trips
 
     def test_geometry_follows_the_most_common_shape_between_the_two_stops(self):
         self.land("static", gtfs({"t1": (8 * 60, "S1"), "t2": (9 * 60, "S1"), "t3": (10 * 60, "S2")}))
