@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="WheresTheBus.Api.Tests/WheresTheBus.Api.Tests.csproj" />
+  <Project Path="WheresTheBus.Api/WheresTheBus.Api.csproj" />
+</Solution>

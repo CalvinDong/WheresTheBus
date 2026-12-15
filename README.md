@@ -17,9 +17,10 @@ TfNSW APIs ──Python──▶ Data lake Bronze (raw .zip/.pb, unchanged)
 |--------------|-------------------------------------------|----------|
 | `ingestion/` | Python collectors writing Bronze snapshots | Built    |
 | `pipelines/` | PySpark / Databricks Bronze→Silver→Gold    | Bronze, Silver, Gold built (local) |
+| `contracts/` | Serving database schema shared by export and API | Built |
 | `warehouse/` | Snowflake DDL and loads                    | Planned  |
-| `api/`       | .NET Web API                               | Planned  |
-| `web/`       | React + TypeScript map                     | Planned  |
+| `api/`       | .NET Web API                               | Prototype |
+| `web/`       | React + TypeScript map                     | Prototype |
 
 # Ingestion
 
@@ -244,3 +245,49 @@ stretches near it.
 Medians and percentiles use `percentile_approx` (exact on small groups; the lower
 middle value for an even count). Expect few samples per stretch until weeks of data
 are collected, and note the last-prediction lag described above.
+
+# Web app prototype (.NET API + React map)
+
+```text
+Gold (Delta) --python pipelines/run.py export--> data/serving/wheresthebus.db (SQLite)
+             --> api/  ASP.NET Core minimal API (.NET 10), IDelayStore -> SqliteDelayStore
+             --> web/  Vite + React + TypeScript + MapLibre GL (OpenFreeMap basemap, no key)
+```
+
+The SQLite file stands in for the serving warehouse (Snowflake later): the API never
+reads Delta files. Its schema is `contracts/serving-schema.sql`, used by both the
+Python export and the API tests. The export writes to a temporary file and swaps it in.
+
+## Run
+
+```sh
+python pipelines/run.py all && python pipelines/run.py export   # refresh the data
+
+cd api && dotnet run --project WheresTheBus.Api                  # http://localhost:5080
+cd web && npm install && npm run dev                             # http://localhost:5173 (proxies /api)
+```
+
+## API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/meta` | Export time, data date range, counts |
+| `GET /api/routes` | Routes with stretches, samples, worst median delay added (stretches with ≥ 3 samples) |
+| `GET /api/routes/{routeId}/segments?dayType=all&hour=8&minSamples=3` | GeoJSON FeatureCollection: every stretch of the route with its delay for the filter; `hasEnoughSamples` marks those to colour |
+| `GET /api/hotspots?dayType&hour&minSamples&limit` | GeoJSON of the worst stretches network-wide |
+
+`dayType` is `all`, `weekday`, `saturday` or `sunday`; `hour` is 0-23 Sydney time
+(omit for all hours). Bad filters return 400 with the field, an unknown route 404,
+and a missing export 503 with a hint.
+
+## Checks
+
+```sh
+(cd api && dotnet test)          # HTTP tests against a real SQLite database
+(cd web && npm test)             # Vitest + Testing Library
+(cd web && npm run build)        # type-check and production build
+```
+
+The map component itself (MapLibre needs WebGL) is not covered by the automated tests;
+check it in a browser. The feed covers Newcastle and the Central Coast as well as
+Sydney, and all regions are listed.

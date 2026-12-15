@@ -2,5 +2,13 @@
 __pycache__/
 *.pyc
 .env
-data/
+/data/
 WhereDaBusAt_Key.txt
+
+# .NET
+bin/
+obj/
+
+# Node
+node_modules/
+web/dist/
