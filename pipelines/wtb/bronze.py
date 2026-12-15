@@ -7,7 +7,7 @@ adds snapshots it has not seen before, so re-running never duplicates rows.
 from pyspark.sql import functions as F
 from pyspark.sql.types import LongType, StringType, StructField, StructType
 
-from wtb.lake import Lake, merge_insert_new
+from wtb.lake import Lake, exists, merge_insert_new, read
 
 # Explicit schema: metadata differs by kind (static has archive_members, realtime has
 # entity_count/feed_timestamp) and inference would vary with whatever files exist.
@@ -51,23 +51,40 @@ def read_metadata(spark, landing_roots):
     )
 
 
-def run(spark, landing_roots, lake: Lake):
-    """Register new snapshots and load new protobuf payloads. Returns counts added."""
+def register_snapshots(spark, landing_roots, lake: Lake):
+    """Insert snapshots not yet in bronze.snapshots; returns how many were added."""
     snapshots = read_metadata(spark, landing_roots)
-    new = merge_insert_new(spark, lake.table("bronze", "snapshots"), snapshots, ["snapshot_id"])
-    added = {"snapshots": new.count()}
+    return merge_insert_new(spark, lake.table("bronze", "snapshots"), snapshots, ["snapshot_id"]).count()
+
+
+def load_payloads(spark, lake: Lake, kind):
+    """Load payloads for every registered snapshot of this kind that has none yet.
+
+    Driven by the snapshots table rather than by what this run registered, so a run
+    that crashed after registering snapshots still gets their payloads loaded next time.
+    """
+    target = lake.table("bronze", f"{kind}_payloads")
+    wanted = read(spark, lake.table("bronze", "snapshots")).filter(F.col("kind") == kind)
+    if exists(spark, target):
+        wanted = wanted.join(read(spark, target).select("snapshot_id"), "snapshot_id", "left_anti")
+    wanted = wanted.select("snapshot_id", "sha256", "feed_timestamp", "payload_path").localCheckpoint(eager=True)
+    paths = [row.payload_path for row in wanted.select("payload_path").collect()]
+    if not paths:
+        return 0
+    payloads = (
+        spark.read.format("binaryFile").option("recursiveFileLookup", "true").load(paths)
+        .select(F.col("path").alias("payload_path"), "content")
+        .join(wanted, "payload_path")
+        .drop("payload_path")
+    )
+    return merge_insert_new(spark, target, payloads, ["snapshot_id"]).count()
+
+
+def run(spark, landing_roots, lake: Lake):
+    """Register new snapshots, then load any missing protobuf payloads. Returns counts added."""
+    added = {"snapshots": register_snapshots(spark, landing_roots, lake)}
+    if not exists(spark, lake.table("bronze", "snapshots")):
+        return {**added, **{f"{kind}_payloads": 0 for kind in PROTOBUF_KINDS}}
     for kind in PROTOBUF_KINDS:
-        wanted = new.filter(F.col("kind") == kind)
-        paths = [row.payload_path for row in wanted.select("payload_path").collect()]
-        if not paths:
-            added[f"{kind}_payloads"] = 0
-            continue
-        payloads = (
-            spark.read.format("binaryFile").option("recursiveFileLookup", "true").load(paths)
-            .select(F.col("path").alias("payload_path"), "content")
-            .join(wanted.select("snapshot_id", "sha256", "feed_timestamp", "payload_path"), "payload_path")
-            .drop("payload_path")
-        )
-        merge_insert_new(spark, lake.table("bronze", f"{kind}_payloads"), payloads, ["snapshot_id"])
-        added[f"{kind}_payloads"] = len(paths)
+        added[f"{kind}_payloads"] = load_payloads(spark, lake, kind)
     return added

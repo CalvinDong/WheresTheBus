@@ -116,7 +116,9 @@ hours, 07-10 and 16-19 local). The same seed and inputs reproduce identical snap
 How the simulation works: each trip gets a random starting delay, small random noise
 per segment and the hotspot's extra delay. Stops already passed report the actual
 delay; later stops carry the latest delay forward as a prediction, never earlier
-than the feed time. Bronze partitions use collection time; the simulated time is
+than the feed time. Like the real TfNSW feed, a passed stop drops out of the feed
+after `--passed-linger` seconds (default 10; `0` drops it at once; `--keep-passed`
+keeps every passed stop), and a trip leaves the feed when no stops remain. Bronze partitions use collection time; the simulated time is
 the feed header timestamp. Limits: the window must fall within one calendar day,
 and only trip updates (not vehicle positions) are generated.
 
@@ -195,6 +197,11 @@ passing (`passed_report`) is rare. Otherwise the arrival is the last prediction 
 the stop disappeared while the trip was still in the feed (`last_prediction`). Stops
 still ahead of the bus, and trips that left the feed entirely, are excluded.
 
-Known limits: if a run crashes between updating `trip_stop_arrivals` and recording the
-chunk as processed, the retry double-counts `report_count` for that chunk (arrival
-values are unaffected). Static bundles with nested operator ZIPs are rejected.
+Crash safety: every step can be retried after a crash at any point. Bronze loads
+payloads for any registered snapshot that lacks one (not just this run's), Silver
+deletes a chunk's partial rows before re-appending, and `trip_stop_arrivals` recounts
+`report_count` from `stop_time_updates` instead of adding to it.
+
+With 60 s polling, a `last_prediction` arrival can be up to one poll stale, so part of
+a stretch's delay can show up on the next stretch (about 30 s on synthetic hotspots).
+Static bundles with nested operator ZIPs are rejected.

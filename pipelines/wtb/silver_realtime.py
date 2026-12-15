@@ -144,28 +144,57 @@ def append(df, path, partition_by):
     df.write.format("delta").mode("append").partitionBy(*partition_by).save(path)
 
 
+ARRIVAL_KEYS = ("trip_id", "start_date", "stop_sequence")
+REPORT_WINDOW_DAYS = 2  # a trip-stop's reports all fall within this many days of each other
+
+
+def arrival_reports(updates):
+    """Stop-level reports that can describe an arrival (no skipped stops, no trip-only rows)."""
+    return (updates
+            .filter(F.col("stop_sequence").isNotNull() & F.col("trip_id").isNotNull())
+            .filter(F.coalesce(F.col("stop_schedule_relationship"), F.lit("SCHEDULED")) != "SKIPPED"))
+
+
+def recount_reports(spark, lake, batch, updates):
+    """Total reports per touched key, counted from stop_time_updates itself.
+
+    Counting from the table (which never holds a payload twice) instead of adding the
+    batch's count to the stored one makes a retried chunk give the same answer.
+    """
+    low, high = updates.agg(F.min("feed_date"), F.max("feed_date")).first()
+    stored = (read(spark, lake.table("silver", "stop_time_updates"))
+              .filter(F.col("feed_date").between(F.date_sub(F.lit(low), REPORT_WINDOW_DAYS),
+                                                 F.date_add(F.lit(high), REPORT_WINDOW_DAYS))))
+    counts = arrival_reports(stored).groupBy(*ARRIVAL_KEYS).agg(F.count("*").alias("report_count"))
+    b, c = batch.alias("b"), counts.alias("c")
+    match = [F.col("b.trip_id") == F.col("c.trip_id"), F.col("b.start_date").eqNullSafe(F.col("c.start_date")),
+             F.col("b.stop_sequence") == F.col("c.stop_sequence")]
+    return b.drop("report_count").join(c, match, "left").select("b.*", F.col("c.report_count"))
+
+
 def update_arrivals(spark, lake, updates):
     """Fold a batch of stop_time_updates into trip_stop_arrivals.
 
     Per (trip, service date, stop sequence): count every report, keep the newest report
     of any kind (last_report_*), and the newest one made after the bus had passed
     (observed_*: reported time <= feed time). See inferred_arrivals for how they combine.
+    Every field is either recounted from stop_time_updates or picked as the newest by
+    feed time, so applying the same chunk twice (a retry after a crash) changes nothing.
+    Expects this chunk's rows to be in stop_time_updates already.
     """
     from delta.tables import DeltaTable
 
     event_time = F.coalesce("arrival_time", "departure_time")
-    rows = (updates
-            .filter(F.col("stop_sequence").isNotNull() & F.col("trip_id").isNotNull())
-            .filter(F.coalesce(F.col("stop_schedule_relationship"), F.lit("SCHEDULED")) != "SKIPPED")
+    rows = (arrival_reports(updates)
             .withColumn("event_time", event_time)
             .withColumn("delay", F.coalesce("arrival_delay", "departure_delay"))
             .withColumn("passed", F.col("event_time") <= F.unix_timestamp("feed_timestamp")))
     report = F.struct("feed_timestamp", "event_time", "delay", "snapshot_id")
     passed = F.when(F.col("passed"), report)
-    batch = (rows.groupBy("trip_id", "start_date", "stop_sequence")
+    batch = (rows.groupBy(*ARRIVAL_KEYS)
              .agg(F.first("route_id", ignorenulls=True).alias("route_id"),
                   F.first("stop_id", ignorenulls=True).alias("stop_id"),
-                  F.count("*").alias("report_count"),
+                  F.lit(None).cast("long").alias("report_count"),  # filled by recount_reports
                   F.min("feed_timestamp").alias("first_reported"),
                   F.max("feed_timestamp").alias("last_reported"),
                   F.max(report).alias("r"),  # struct max = newest feed_timestamp first
@@ -178,6 +207,7 @@ def update_arrivals(spark, lake, updates):
                      F.timestamp_seconds("p.event_time").alias("observed_time"),
                      F.col("p.delay").alias("observed_delay"),
                      F.col("p.snapshot_id").alias("observed_snapshot_id")))
+    batch = recount_reports(spark, lake, batch, updates)
     path = lake.table("silver", "trip_stop_arrivals")
     if not exists(spark, path):
         batch.write.format("delta").save(path)
@@ -188,7 +218,7 @@ def update_arrivals(spark, lake, updates):
     (DeltaTable.forPath(spark, path).alias("t")
      .merge(batch.alias("s"), "t.trip_id = s.trip_id AND t.start_date <=> s.start_date AND t.stop_sequence = s.stop_sequence")
      .whenMatchedUpdate(set={
-         "report_count": "t.report_count + s.report_count",
+         "report_count": "s.report_count",
          "first_reported": "least(t.first_reported, s.first_reported)",
          "last_reported": "greatest(t.last_reported, s.last_reported)",
          **{c: latest(c) for c in ("last_report_time", "last_report_delay")},

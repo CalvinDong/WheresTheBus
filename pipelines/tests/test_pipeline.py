@@ -142,6 +142,17 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(payloads[first.name], (first / "feed.pb").read_bytes())
         self.assertEqual(payloads[second.name], (second / "feed.pb").read_bytes())
 
+    def test_payloads_still_load_after_a_crash_between_registering_and_loading(self):
+        first = self.land("realtime", trip_feed(1000, {"t1": [(1, "A", 1100, 5)]}))
+        self.land("realtime", trip_feed(1060, {"t1": [(1, "A", 1100, 7)]}))
+        bronze.register_snapshots(self.spark, [self.landing], self.lake)  # then the run dies
+
+        added = bronze.run(self.spark, [self.landing], self.lake)
+        self.assertEqual(added, {"snapshots": 0, "realtime_payloads": 2, "vehiclepos_payloads": 0})
+        payloads = {r.snapshot_id: bytes(r.content) for r in self.table("bronze", "realtime_payloads").collect()}
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[first.name], (first / "feed.pb").read_bytes())
+
     # Silver static ---------------------------------------------------------
 
     def test_static_tables_are_typed_and_versioned_by_content(self):
@@ -254,6 +265,23 @@ class PipelineTests(unittest.TestCase):
             self.run_all()
         self.assert_expected_arrivals()
 
+    def test_retry_after_a_crash_mid_chunk_does_not_double_count(self):
+        for payload in self.FEEDS:
+            self.land("realtime", payload)
+        bronze.run(self.spark, [self.landing], self.lake)
+
+        def crash_after_writing(spark, lake, batch):
+            silver_realtime.decode_trip_update_batch(spark, lake, batch)
+            raise RuntimeError("worker lost")  # dies before the chunk is marked processed
+
+        with self.assertRaisesRegex(RuntimeError, "worker lost"):
+            silver_realtime.process(self.spark, self.lake, "realtime", crash_after_writing, chunk_size=120)
+        self.assertEqual(silver_realtime.run(self.spark, self.lake)["trip_update_payloads"], 4)  # retried
+
+        self.assert_expected_arrivals()  # report counts 3, 4, 4 rather than doubled
+        self.assertEqual(self.table("silver", "stop_time_updates").count(), 12)
+        self.assertEqual(silver_realtime.run(self.spark, self.lake)["trip_update_payloads"], 0)
+
     def test_stop_that_drops_out_of_the_feed_uses_its_last_prediction(self):
         # TfNSW removes passed stops: A is never reported as passed, it just disappears.
         self.land("realtime", trip_feed(1000, {"t1": [(1, "A", 1100, 20), (2, "B", 1400, 20)],
@@ -290,12 +318,13 @@ class PipelineTests(unittest.TestCase):
 
     # End to end ------------------------------------------------------------
 
-    def test_synthetic_hotspot_is_where_silver_arrivals_add_delay(self):
+    HOTSPOT = {"route_id": "R1", "from_stop_id": "B", "to_stop_id": "C", "extra_seconds": 300, "peak_only": False}
+
+    def test_synthetic_hotspot_is_where_passed_reports_add_delay(self):
         static = self.land("static", static_zip())
-        hotspot = {"route_id": "R1", "from_stop_id": "B", "to_stop_id": "C", "extra_seconds": 300,
-                   "peak_only": False}
         run = synthetic.generate(static / "feed.zip", self.landing.parent / "synthetic", date(2026, 12, 16),
-                                 ["100"], time(7, 45), time(9, 0), hotspots=[hotspot], seed=3)
+                                 ["100"], time(7, 45), time(9, 0), hotspots=[self.HOTSPOT], seed=3,
+                                 passed_linger=None)  # every passed stop stays: tests passed reports
         bronze.run(self.spark, [self.landing, run / "bronze"], self.lake)
         silver_static.run(self.spark, self.lake)
         silver_realtime.run(self.spark, self.lake)
@@ -312,6 +341,32 @@ class PipelineTests(unittest.TestCase):
             else:
                 self.assertLess(abs(row.added), 60, row)
         self.assertEqual(sum((r.from_stop, r.stop_id) == ("B", "C") for r in added), 2)
+
+    def test_synthetic_hotspot_is_found_when_passed_stops_drop_out_like_tfnsw(self):
+        static = self.land("static", static_zip())
+        run = synthetic.generate(static / "feed.zip", self.landing.parent / "synthetic", date(2026, 12, 16),
+                                 ["100"], time(7, 45), time(9, 0), step=20, hotspots=[self.HOTSPOT], seed=3,
+                                 passed_linger=0)  # a stop vanishes the moment the bus reaches it
+        bronze.run(self.spark, [self.landing, run / "bronze"], self.lake)
+        silver_static.run(self.spark, self.lake)
+        silver_realtime.run(self.spark, self.lake)
+
+        arrivals = silver_realtime.inferred_arrivals(self.spark, self.lake)
+        self.assertEqual({r.method for r in arrivals.select("method").distinct().collect()}, {"last_prediction"})
+        # D is each trip's last stop: the trip leaves the feed with it, so it is never confirmed.
+        finished = {(r.trip_id, r.stop_id) for r in arrivals.collect()}
+        self.assertEqual(finished, {(t, s) for t in ("t1", "t2") for s in "ABC"})
+        order = Window.partitionBy("trip_id", "start_date").orderBy("stop_sequence")
+        added = (arrivals.withColumn("from_stop", F.lag("stop_id").over(order))
+                 .withColumn("added", F.col("arrival_delay") - F.lag("arrival_delay").over(order))
+                 .filter("added IS NOT NULL").collect())
+        steps = {(r.trip_id, r.from_stop + r.stop_id): r.added for r in added}
+        self.assertEqual(set(steps), {(t, seg) for t in ("t1", "t2") for seg in ("AB", "BC")})
+        for (trip_id, segment), seconds in steps.items():
+            if segment == "BC":
+                self.assertGreaterEqual(seconds, 240, trip_id)
+            else:
+                self.assertLess(abs(seconds), 60, trip_id)
 
 
 if __name__ == "__main__":

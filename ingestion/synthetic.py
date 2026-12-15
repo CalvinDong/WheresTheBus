@@ -6,6 +6,11 @@ segments. Snapshots are written through the same Bronze path as real data, and
 ground_truth.json records the hotspots so later layers (Silver/Gold) can be
 checked: the pipeline should rediscover exactly these segments.
 
+Like the real TfNSW feed, a stop drops out of the feed once the bus passes it: it
+lingers for passed_linger seconds (default 10, which with 60 s polling catches about
+the share of passed reports seen in real data), and a trip leaves the feed once it
+has no stops left to report.
+
 Example:
     python ingestion/synthetic.py data/bronze/gtfs_static/.../feed.zip \\
         --date 2026-12-16 --route 333 --route 370 --start 06:00 --end 10:00
@@ -31,7 +36,8 @@ from ingest import collect, write_json
 SYDNEY = ZoneInfo("Australia/Sydney")
 PEAK_HOURS = (range(7, 10), range(16, 19))  # local hour of the segment's scheduled start
 LOOKAHEAD = 600  # seconds a trip appears in the feed before its first stop
-LINGER = 120  # seconds a trip stays in the feed after its last stop
+LINGER = 120  # seconds a trip stays in the feed after its last stop (if it has stops to show)
+PASSED_LINGER = 10  # seconds a passed stop stays in the feed, like TfNSW
 LOG = logging.getLogger(__name__)
 
 
@@ -132,8 +138,12 @@ def simulate(trips, service_date, hotspots, rng, noise_seconds=10):
     return origin
 
 
-def build_feed(trips, origin, service_date, now):
-    """Feed as seen at `now`: passed stops carry actual delay, later stops a naive prediction."""
+def build_feed(trips, origin, service_date, now, passed_linger=PASSED_LINGER):
+    """Feed as seen at `now`: passed stops carry actual delay, later stops a naive prediction.
+
+    A passed stop is shown only while now - arrival < passed_linger (None keeps every
+    passed stop, 0 drops it the moment the bus arrives).
+    """
     feed = gtfs_realtime_pb2.FeedMessage()
     feed.header.gtfs_realtime_version = "2.0"
     feed.header.incrementality = gtfs_realtime_pb2.FeedHeader.FULL_DATASET
@@ -143,6 +153,19 @@ def build_feed(trips, origin, service_date, now):
         actual = [origin + sched + delay for (_, _, sched), delay in zip(trip["stops"], trip["delays"])]
         if not actual[0] - LOOKAHEAD <= now <= actual[-1] + LINGER:
             continue
+        known = 0  # prediction before departure: on time
+        shown = []
+        for (sequence, stop_id, sched), delay, arrived in zip(trip["stops"], trip["delays"], actual):
+            if arrived <= now:
+                known = delay
+                if passed_linger is not None and now - arrived >= passed_linger:
+                    continue  # passed long enough ago to have dropped out of the feed
+                shown.append((sequence, stop_id, sched, delay))
+            else:
+                # A stop not yet reached is never predicted in the past, so time <= now means passed.
+                shown.append((sequence, stop_id, sched, max(known, now + 1 - (origin + sched))))
+        if not shown:
+            continue  # nothing left to report: the trip leaves the feed
         entity = feed.entity.add(id=trip_id)
         update = entity.trip_update
         update.trip.trip_id = trip_id
@@ -150,14 +173,10 @@ def build_feed(trips, origin, service_date, now):
         update.trip.start_date = service_date.strftime("%Y%m%d")
         update.trip.schedule_relationship = gtfs_realtime_pb2.TripDescriptor.SCHEDULED
         update.timestamp = now
-        known = 0  # prediction before departure: on time
-        for (sequence, stop_id, sched), delay, arrived in zip(trip["stops"], trip["delays"], actual):
-            if arrived <= now:
-                known = delay
+        for sequence, stop_id, sched, delay in shown:
             stu = update.stop_time_update.add(stop_sequence=sequence, stop_id=stop_id)
-            # A stop not yet reached is never predicted in the past, so time <= now means passed.
-            stu.arrival.delay = delay if arrived <= now else max(known, now + 1 - (origin + sched))
-            stu.arrival.time = origin + sched + stu.arrival.delay
+            stu.arrival.delay = delay
+            stu.arrival.time = origin + sched + delay
     return feed
 
 
@@ -182,10 +201,12 @@ class _FixedSession:
 
 
 def generate(static_zip, output, service_date, routes, start, end, step=60,
-             hotspot_count=3, hotspots=None, seed=0):
+             hotspot_count=3, hotspots=None, seed=0, passed_linger=PASSED_LINGER):
     """Write snapshots for [start, end] local time; returns the run folder."""
     if step < 1 or end <= start:
         raise ValueError("Need a positive step and end after start")
+    if passed_linger is not None and passed_linger < 0:
+        raise ValueError("passed_linger must be zero or more seconds")
     rng = random.Random(seed)
     trips = load_trips(static_zip, service_date, routes)
     if hotspots is None:
@@ -196,13 +217,14 @@ def generate(static_zip, output, service_date, routes, start, end, step=60,
     last = int(datetime.combine(service_date, end, tzinfo=SYDNEY).timestamp())
     snapshots = 0
     for now in range(first, last + 1, step):
-        feed = build_feed(trips, origin, service_date, now)
+        feed = build_feed(trips, origin, service_date, now, passed_linger)
         collect(_FixedSession(feed.SerializeToString()), "realtime", run)
         snapshots += 1
     write_json(run / "ground_truth.json", {
         "schema_version": 1, "static_zip": str(static_zip), "service_date": service_date.isoformat(),
         "routes": sorted(routes), "window_local": [start.isoformat(), end.isoformat()],
-        "step_seconds": step, "seed": seed, "trip_count": len(trips), "snapshot_count": snapshots,
+        "step_seconds": step, "seed": seed, "passed_linger_seconds": passed_linger,
+        "trip_count": len(trips), "snapshot_count": snapshots,
         "peak_hours_local": [[h.start, h.stop] for h in PEAK_HOURS], "hotspots": hotspots,
     })
     LOG.info("Wrote %d synthetic snapshots for %d trips: %s", snapshots, len(trips), run)
@@ -219,13 +241,19 @@ def main():
     parser.add_argument("--step", type=int, default=60, help="Seconds between snapshots")
     parser.add_argument("--hotspots", type=int, default=3, help="Number of hotspot segments")
     parser.add_argument("--seed", type=int, default=0)
+    linger = parser.add_mutually_exclusive_group()
+    linger.add_argument("--passed-linger", type=int, default=PASSED_LINGER,
+                        help="Seconds a passed stop stays in the feed (default 10, like TfNSW; 0 drops at once)")
+    linger.add_argument("--keep-passed", action="store_true",
+                        help="Keep every passed stop in the feed (easier to inspect, unlike TfNSW)")
     parser.add_argument("--output", type=Path, default=Path("data/synthetic"))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("ingest").setLevel(logging.WARNING)  # one line per snapshot is noise here
     try:
         generate(args.static_zip, args.output, args.date, args.route, args.start, args.end,
-                 args.step, args.hotspots, seed=args.seed)
+                 args.step, args.hotspots, seed=args.seed,
+                 passed_linger=None if args.keep_passed else args.passed_linger)
     except ValueError as exc:
         parser.error(str(exc))
 

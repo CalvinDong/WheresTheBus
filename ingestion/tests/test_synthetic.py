@@ -101,7 +101,7 @@ class SyntheticTests(unittest.TestCase):
         self.assertEqual(set(load_trips(self.static, WEDNESDAY, ["R2"])), {"t4"})
 
     def test_hotspot_is_the_segment_where_delay_builds_up(self):
-        run = self.run_generator(time(7, 45), time(9, 0),
+        run = self.run_generator(time(7, 45), time(9, 0), passed_linger=None,
                                  hotspots=[{**B_TO_C, "peak_only": False}])
         observed = observed_delays(run)
         self.assertEqual(set(observed), {"t1", "t2", "t5"})
@@ -112,14 +112,15 @@ class SyntheticTests(unittest.TestCase):
             self.assertLess(abs(steps["CD"]), 60, trip_id)
 
     def test_peak_only_hotspot_is_not_applied_off_peak(self):
-        run = self.run_generator(time(7, 45), time(12, 30), step=120,
+        run = self.run_generator(time(7, 45), time(12, 30), step=120, passed_linger=None,
                                  hotspots=[{**B_TO_C, "peak_only": True}])
         observed = observed_delays(run)
         self.assertGreaterEqual(increments(observed["t1"])["BC"], 240)  # 08:05 is peak
         self.assertLess(abs(increments(observed["t7"])["BC"]), 60)  # 12:05 is off-peak
 
     def test_passed_stop_delay_is_fixed_and_trips_leave_the_feed(self):
-        run = self.run_generator(time(7, 40), time(8, 40), hotspots=[{**B_TO_C, "peak_only": False}])
+        run = self.run_generator(time(7, 40), time(8, 40), passed_linger=None,
+                                 hotspots=[{**B_TO_C, "peak_only": False}])
         feeds = snapshots(run)
         settled = {}
         present = {}
@@ -145,12 +146,43 @@ class SyntheticTests(unittest.TestCase):
         late = {"late": trips["late"]}
         origin = simulate(late, WEDNESDAY, [], random.Random(1))
         now = int(datetime(2026, 12, 17, 0, 15, tzinfo=SYDNEY).timestamp())
-        feed = build_feed(late, origin, WEDNESDAY, now)
+        feed = build_feed(late, origin, WEDNESDAY, now, passed_linger=None)
         update = feed.entity[0].trip_update
         self.assertEqual(update.trip.start_date, "20261216")  # service date, not calendar date
         first = update.stop_time_update[0]
         scheduled = int(datetime(2026, 12, 17, 0, 10, tzinfo=SYDNEY).timestamp())
         self.assertEqual(first.arrival.time, scheduled + first.arrival.delay)
+
+    def test_passed_stops_drop_out_after_the_linger_like_tfnsw(self):
+        trips = load_trips(self.static, WEDNESDAY, ["100"])
+        t1 = {"t1": trips["t1"]}
+        origin = simulate(t1, WEDNESDAY, [], random.Random(5))
+        reach_b = origin + t1["t1"]["stops"][1][2] + t1["t1"]["delays"][1]  # actual arrival at B
+        stops_at = lambda now, linger: [stu.stop_id for stu in
+                                        build_feed(t1, origin, WEDNESDAY, now, linger).entity[0].trip_update.stop_time_update]
+        self.assertEqual(stops_at(reach_b, 10), list("BCD"))  # A passed minutes ago; B just reached
+        self.assertEqual(stops_at(reach_b + 9, 10), list("BCD"))
+        self.assertEqual(stops_at(reach_b + 10, 10), list("CD"))
+        self.assertEqual(stops_at(reach_b, 0), list("CD"))  # 0 drops a stop the moment it is reached
+        self.assertEqual(stops_at(reach_b + 600, None), list("ABCD"))  # keep-passed: every stop stays
+
+    def test_trip_leaves_the_feed_once_no_stops_remain_and_default_hides_passed_stops(self):
+        run = self.run_generator(time(7, 45), time(9, 0), hotspots=[], seed=2)  # no extra delay
+        truth = json.loads((run / "ground_truth.json").read_text())
+        self.assertEqual(truth["passed_linger_seconds"], 10)
+        for _, feed in snapshots(run):
+            for entity in feed.entity:
+                stops = entity.trip_update.stop_time_update
+                self.assertTrue(stops, entity.id)  # never an empty trip
+                for stu in stops:
+                    self.assertLess(feed.header.timestamp - stu.arrival.time, 10, (entity.id, stu.stop_id))
+        at = lambda hh, mm: int(datetime(2026, 12, 16, hh, mm, tzinfo=SYDNEY).timestamp())
+        present = {f.header.timestamp: {e.id for e in f.entity} for _, f in snapshots(run)}
+        self.assertNotIn("t1", present[at(8, 25)])  # D (08:15 + small delay) passed long ago
+
+    def test_negative_linger_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "passed_linger"):
+            self.run_generator(time(8), time(9), passed_linger=-1)
 
     def test_seed_reproduces_the_run(self):
         payloads = lambda run: [f.SerializeToString() for _, f in snapshots(run)]
