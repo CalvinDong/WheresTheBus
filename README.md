@@ -16,7 +16,7 @@ TfNSW APIs ──Python──▶ Data lake Bronze (raw .zip/.pb, unchanged)
 | Folder       | Purpose                                   | Status   |
 |--------------|-------------------------------------------|----------|
 | `ingestion/` | Python collectors writing Bronze snapshots | Built    |
-| `pipelines/` | PySpark / Databricks Bronze→Silver→Gold    | Planned  |
+| `pipelines/` | PySpark / Databricks Bronze→Silver→Gold    | Bronze + Silver built (local) |
 | `warehouse/` | Snowflake DDL and loads                    | Planned  |
 | `api/`       | .NET Web API                               | Planned  |
 | `web/`       | React + TypeScript map                     | Planned  |
@@ -146,3 +146,55 @@ References: [TfNSW documentation](https://opendata.transport.nsw.gov.au/develope
 [TfNSW API authentication example](https://opendataforum.transport.nsw.gov.au/t/code-change-for-programmatic-download-of-gtfs-and-txc-files/436),
 [GTFS Python bindings](https://gtfs.org/documentation/realtime/language-bindings/python/),
 [GTFS realtime reference](https://gtfs.org/documentation/realtime/reference/).
+
+# Pipelines (PySpark + Delta Lake)
+
+Bronze and Silver run locally with PySpark 4.3 and Delta Lake 4.5. The same code is
+meant to run on Databricks later (it reuses an existing Spark session and avoids RDDs).
+
+## Setup
+
+```sh
+brew install openjdk@17          # Spark 4 needs Java 17+; used automatically if JAVA_HOME is unset
+python -m pip install -r pipelines/requirements.txt
+```
+
+The first run downloads Delta's Java libraries from Maven (about 40 s).
+
+## Run
+
+```sh
+python pipelines/run.py all                      # data/bronze -> data/lakehouse
+python pipelines/run.py bronze                   # or one layer at a time
+python pipelines/run.py silver
+
+# Synthetic run plus the real timetable it was generated from, in its own lake:
+python pipelines/run.py all --landing data/bronze/gtfs_static \
+  --landing data/synthetic/run=<id>/bronze --lake data/lakehouse_synthetic
+
+(cd pipelines && python -m unittest discover -s tests)   # ~90 s, starts local Spark
+```
+
+Every step processes only what is new, so re-running is safe and cheap.
+
+## Tables (`data/lakehouse/<layer>/<table>`, Delta format)
+
+| Table | One row per | Notes |
+|---|---|---|
+| `bronze/snapshots` | completed snapshot | Only folders with `metadata.json`; inserted once by `snapshot_id` |
+| `bronze/realtime_payloads`, `bronze/vehiclepos_payloads` | protobuf snapshot | Raw bytes read with Spark's `binaryFile` source |
+| `silver/routes`, `trips`, `stops`, `stop_times`, `shapes`, `calendar`, `calendar_dates`, `agency` | timetable row | Typed; partitioned by `feed_version` (bundle SHA-256), so unchanged daily downloads add nothing. `stop_times` adds `arrival_seconds`/`departure_seconds` since service-day origin (times past 24:00 kept) |
+| `silver/feed_versions` | timetable version | Written last; marks a version complete |
+| `silver/stop_time_updates` | snapshot × trip × stop | Decoded trip updates; missing delay stays null; cancelled trips kept as one row; identical payloads decoded once |
+| `silver/trip_stop_arrivals` | trip × service date × stop | Report count, newest report, and newest report made after the bus passed; maintained with `MERGE` so batches can arrive in any order |
+| `silver/vehicle_positions` | snapshot × vehicle | GPS points for later map matching |
+
+`wtb.silver_realtime.inferred_arrivals()` gives the arrival per finished stop.
+TfNSW drops a stop from the feed once the bus passes it, so a report made after
+passing (`passed_report`) is rare. Otherwise the arrival is the last prediction before
+the stop disappeared while the trip was still in the feed (`last_prediction`). Stops
+still ahead of the bus, and trips that left the feed entirely, are excluded.
+
+Known limits: if a run crashes between updating `trip_stop_arrivals` and recording the
+chunk as processed, the retry double-counts `report_count` for that chunk (arrival
+values are unaffected). Static bundles with nested operator ZIPs are rejected.
