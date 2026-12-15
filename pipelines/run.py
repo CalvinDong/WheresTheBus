@@ -1,10 +1,13 @@
 """Run the lakehouse layers locally.
 
-    python pipelines/run.py all                      # bronze then silver
+    python pipelines/run.py all                      # bronze, silver, then gold
     python pipelines/run.py bronze --landing data/bronze --lake data/lakehouse
     # synthetic realtime plus the real timetable it was generated from:
     python pipelines/run.py all --landing data/bronze/gtfs_static \
         --landing data/synthetic/run=<id>/bronze --lake data/lakehouse_synthetic
+
+    # quick look: one route's stretches coloured by delay, for geojson.io
+    python pipelines/run.py geojson --route 333 --out route-333.geojson
 
 Each step only processes what is new, so it is safe to re-run.
 """
@@ -18,7 +21,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from wtb import bronze, silver_realtime, silver_static  # noqa: E402
+from wtb import bronze, gold, silver_realtime, silver_static  # noqa: E402
 from wtb.lake import Lake  # noqa: E402
 from wtb.spark import get_spark  # noqa: E402
 
@@ -27,12 +30,27 @@ LOG = logging.getLogger("wtb")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=["bronze", "silver", "all"])
+    parser.add_argument("step", choices=["bronze", "silver", "gold", "all", "geojson"])
     parser.add_argument("--landing", type=Path, action="append",
                         help="Raw snapshot folder written by ingestion; repeatable (default data/bronze)")
     parser.add_argument("--lake", type=Path, default=Path("data/lakehouse"), help="Delta tables root")
+    parser.add_argument("--route", help="geojson: route_id or route_short_name")
+    parser.add_argument("--day-type", default="all", choices=["all", "weekday", "saturday", "sunday"])
+    parser.add_argument("--hour", type=int, help="geojson: local hour 0-23 (default all hours)")
+    parser.add_argument("--out", type=Path, help="geojson: output file")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.step == "geojson":
+        if not args.route or not args.out:
+            parser.error("geojson needs --route and --out")
+        spark = get_spark()
+        try:
+            collection = gold.geojson(spark, Lake(args.lake), args.route, args.day_type, args.hour)
+        except ValueError as exc:
+            parser.error(str(exc))
+        args.out.write_text(json.dumps(collection))
+        LOG.info("Wrote %d stretches to %s", len(collection["features"]), args.out)
+        return
     landing = args.landing or [Path("data/bronze")]
     missing = [str(p) for p in landing if not p.is_dir()]
     if missing:
@@ -45,6 +63,8 @@ def main():
     if args.step in ("silver", "all"):
         steps.append(("silver_static", lambda: silver_static.run(spark, lake)))
         steps.append(("silver_realtime", lambda: silver_realtime.run(spark, lake)))
+    if args.step in ("gold", "all"):
+        steps.append(("gold", lambda: gold.run(spark, lake)))
     for name, step in steps:
         started = time.monotonic()
         result = step()

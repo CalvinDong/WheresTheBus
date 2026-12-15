@@ -14,7 +14,7 @@ from pyspark.sql import Window, functions as F
 from pyspark.sql.types import (ArrayType, BooleanType, DoubleType, IntegerType, LongType,
                                StringType, StructField, StructType)
 
-from wtb.lake import Lake, exists, merge_insert_new, read
+from wtb.lake import Lake, enable_change_feed, exists, merge_insert_new, read
 
 TRIP_UPDATE_ROW = StructType([
     StructField("entity_id", StringType()),
@@ -210,8 +210,10 @@ def update_arrivals(spark, lake, updates):
     batch = recount_reports(spark, lake, batch, updates)
     path = lake.table("silver", "trip_stop_arrivals")
     if not exists(spark, path):
-        batch.write.format("delta").save(path)
+        # Change Data Feed lets Gold rebuild only the service dates whose arrivals changed.
+        batch.write.format("delta").option("delta.enableChangeDataFeed", "true").save(path)
         return
+    enable_change_feed(spark, path)  # tables created before Gold existed
     newer = "s.observed_in_feed_at IS NOT NULL AND (t.observed_in_feed_at IS NULL OR s.observed_in_feed_at > t.observed_in_feed_at)"
     keep = lambda col: f"CASE WHEN {newer} THEN s.{col} ELSE t.{col} END"
     latest = lambda col: f"CASE WHEN s.last_reported > t.last_reported THEN s.{col} ELSE t.{col} END"

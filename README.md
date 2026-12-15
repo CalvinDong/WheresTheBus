@@ -16,7 +16,7 @@ TfNSW APIs ──Python──▶ Data lake Bronze (raw .zip/.pb, unchanged)
 | Folder       | Purpose                                   | Status   |
 |--------------|-------------------------------------------|----------|
 | `ingestion/` | Python collectors writing Bronze snapshots | Built    |
-| `pipelines/` | PySpark / Databricks Bronze→Silver→Gold    | Bronze + Silver built (local) |
+| `pipelines/` | PySpark / Databricks Bronze→Silver→Gold    | Bronze, Silver, Gold built (local) |
 | `warehouse/` | Snowflake DDL and loads                    | Planned  |
 | `api/`       | .NET Web API                               | Planned  |
 | `web/`       | React + TypeScript map                     | Planned  |
@@ -151,7 +151,7 @@ References: [TfNSW documentation](https://opendata.transport.nsw.gov.au/develope
 
 # Pipelines (PySpark + Delta Lake)
 
-Bronze and Silver run locally with PySpark 4.3 and Delta Lake 4.5. The same code is
+Bronze, Silver and Gold run locally with PySpark 4.3 and Delta Lake 4.5. The same code is
 meant to run on Databricks later (it reuses an existing Spark session and avoids RDDs).
 
 ## Setup
@@ -169,12 +169,16 @@ The first run downloads Delta's Java libraries from Maven (about 40 s).
 python pipelines/run.py all                      # data/bronze -> data/lakehouse
 python pipelines/run.py bronze                   # or one layer at a time
 python pipelines/run.py silver
+python pipelines/run.py gold
+
+# Quick look before the API exists: drop the file into https://geojson.io
+python pipelines/run.py geojson --route 370 --out route-370.geojson [--day-type weekday] [--hour 8]
 
 # Synthetic run plus the real timetable it was generated from, in its own lake:
 python pipelines/run.py all --landing data/bronze/gtfs_static \
   --landing data/synthetic/run=<id>/bronze --lake data/lakehouse_synthetic
 
-(cd pipelines && python -m unittest discover -s tests)   # ~90 s, starts local Spark
+(cd pipelines && python -m unittest discover -s tests)   # ~6 min, starts local Spark
 ```
 
 Every step processes only what is new, so re-running is safe and cheap.
@@ -205,3 +209,22 @@ deletes a chunk's partial rows before re-appending, and `trip_stop_arrivals` rec
 With 60 s polling, a `last_prediction` arrival can be up to one poll stale, so part of
 a stretch's delay can show up on the next stretch (about 30 s on synthetic hotspots).
 Static bundles with nested operator ZIPs are rejected.
+
+## Gold tables
+
+| Table | One row per | Notes |
+|---|---|---|
+| `gold/segment_observations` | trip × service date × stretch | Consecutive stops from `inferred_arrivals()`: delay at each end, `delay_added`, scheduled vs actual seconds, `hour` (Sydney time of the scheduled departure), `day_type` (from the service date), `quality` (`both_passed` or `predicted`). Partitioned by `start_date` |
+| `gold/segment_delay` | route × direction × stretch × day type × hour | `samples`, `trips`, median / p90 / mean `delay_added`, median scheduled and actual seconds, `share_adding_over_60s`, `samples_both_passed`. `GROUPING SETS` add all-hours rows (`hour` null) and all-days rows (`day_type = 'all'`) |
+| `gold/segment_geometry` | route × direction × stretch (per timetable version) | Road path cut from the stretch's most common shape between the stops' `shape_dist_traveled`, as `[lon, lat]` pairs; `length_m`; stop names. Straight line if the feed has no distances |
+
+Incremental: `trip_stop_arrivals` has Delta Change Data Feed enabled. Gold reads the
+changes since the table version it last processed (kept in `gold/_state`) and rebuilds
+only the affected service dates with `replaceWhere`; `segment_delay` is then
+re-aggregated. Each service date uses the timetable version in effect on that date.
+Shapes are cut with a distance-bucketed range join so each shape point meets only the
+stretches near it.
+
+Medians and percentiles use `percentile_approx` (exact on small groups; the lower
+middle value for an even count). Expect few samples per stretch until weeks of data
+are collected, and note the last-prediction lag described above.

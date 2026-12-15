@@ -50,3 +50,21 @@ def merge_insert_new(spark, path, source, keys, partition_by=None):
         writer = writer.partitionBy(*partition_by)
     writer.save(path)
     return new
+
+
+def enable_change_feed(spark, path):
+    """Turn on Delta Change Data Feed so readers can ask 'what changed since version N'.
+
+    Only commits when the property is missing, so calling it every run is cheap.
+    """
+    from delta.tables import DeltaTable
+
+    properties = DeltaTable.forPath(spark, path).detail().first().properties
+    if properties.get("delta.enableChangeDataFeed") != "true":
+        spark.sql(f"ALTER TABLE delta.`{path}` SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
+
+
+def version(spark, path):
+    from delta.tables import DeltaTable
+
+    return DeltaTable.forPath(spark, path).history(1).first().version
