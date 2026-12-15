@@ -18,7 +18,12 @@ from google.protobuf.json_format import MessageToDict
 from google.transit import gtfs_realtime_pb2
 
 BASE = "https://api.transport.nsw.gov.au/v1/gtfs"
-URLS = {"static": f"{BASE}/schedule/buses", "realtime": f"{BASE}/realtime/buses"}
+URLS = {
+    "static": f"{BASE}/schedule/buses",
+    "realtime": f"{BASE}/realtime/buses",
+    "vehiclepos": f"{BASE}/vehiclepos/buses",
+}
+POLLABLE = ("realtime", "vehiclepos")
 LOG = logging.getLogger(__name__)
 
 
@@ -49,8 +54,12 @@ def inspect_payload(path, kind):
     return details, MessageToDict(feed, preserving_proto_field_name=True)
 
 
-def collect(session, kind, root):
-    """Publish metadata last: its presence marks a completed snapshot."""
+def collect(session, kind, root, write_decoded=False):
+    """Publish metadata last: its presence marks a completed snapshot.
+
+    write_decoded adds a readable feed.json beside protobuf payloads. It is off by
+    default because the JSON is far larger than the protobuf; decode in Silver instead.
+    """
     started = datetime.now(timezone.utc)
     snapshot_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "_" + uuid4().hex
     folder = root / "bronze" / f"gtfs_{kind}" / started.strftime("date=%Y-%m-%d/hour=%H") / snapshot_id
@@ -74,7 +83,7 @@ def collect(session, kind, root):
             raise ValueError("TfNSW returned an empty payload")
         temporary.replace(payload)
         details, decoded = inspect_payload(payload, kind)
-        if decoded is not None:
+        if write_decoded and decoded is not None:
             write_json(folder / "feed.json", decoded)
         write_json(folder / "metadata.json", {
             "schema_version": 1, "snapshot_id": snapshot_id, "source": "tfnsw",
@@ -95,7 +104,7 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def demo(root):
+def demo(root, write_decoded=False):
     """Exercise the exact ingestion path with synthetic data and no credentials."""
     feed = gtfs_realtime_pb2.FeedMessage()
     feed.header.gtfs_realtime_version = "2.0"
@@ -124,27 +133,30 @@ def demo(root):
             return Response()
 
     # Separate synthetic records from real observations.
-    return collect(Session(), "realtime", root / "demo")
+    return collect(Session(), "realtime", root / "demo", write_decoded)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=["static", "realtime", "demo"])
+    parser.add_argument("kind", choices=["static", *POLLABLE, "demo"])
     parser.add_argument("--output", type=Path, default=Path("data"))
-    parser.add_argument("--interval", type=int, help="Poll realtime every N seconds (minimum 30)")
+    parser.add_argument("--interval", type=int,
+                        help="Poll realtime/vehiclepos every N seconds (minimum 30)")
+    parser.add_argument("--json", action="store_true",
+                        help="Also write a readable feed.json for protobuf feeds")
     args = parser.parse_args()
-    if args.interval is not None and (args.kind != "realtime" or args.interval < 30):
-        parser.error("--interval requires realtime and must be at least 30 seconds")
+    if args.interval is not None and (args.kind not in POLLABLE or args.interval < 30):
+        parser.error("--interval requires realtime or vehiclepos and must be at least 30 seconds")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.kind == "demo":
-        demo(args.output)
+        demo(args.output, args.json)
         return
     key = os.environ.get("TFNSW_API_KEY", "").strip()
     if not key:
         parser.error("Set TFNSW_API_KEY to your TfNSW API key")
     with make_session(key) as session:
         while True:
-            collect(session, args.kind, args.output)
+            collect(session, args.kind, args.output, args.json)
             if args.interval is None:
                 break
             time.sleep(args.interval)

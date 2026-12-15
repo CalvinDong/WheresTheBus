@@ -1,14 +1,19 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock
 import zipfile
 
 from google.transit import gtfs_realtime_pb2
-from ingest import collect, inspect_payload, make_session
+from ingest import URLS, collect, inspect_payload, make_session
+
+INGEST = Path(__file__).resolve().parents[1] / "ingest.py"
 
 
 class IngestionTests(unittest.TestCase):
@@ -36,7 +41,7 @@ class IngestionTests(unittest.TestCase):
         cancelled.trip_update.trip.schedule_relationship = gtfs_realtime_pb2.TripDescriptor.CANCELED
         feed.entity.add(id="deleted", is_deleted=True)
         raw = feed.SerializeToString()
-        folder = collect(self.session(raw), "realtime", self.root)
+        folder = collect(self.session(raw), "realtime", self.root, write_decoded=True)
         self.assertEqual((folder / "feed.pb").read_bytes(), raw)
         metadata = json.loads((folder / "metadata.json").read_text())
         self.assertEqual(metadata["sha256"], hashlib.sha256(raw).hexdigest())
@@ -47,6 +52,51 @@ class IngestionTests(unittest.TestCase):
         self.assertNotIn("arrival", stops[1])
         self.assertEqual(entities[1]["trip_update"]["trip"]["schedule_relationship"], "CANCELED")
         self.assertTrue(entities[2]["is_deleted"])
+
+    def test_decoded_json_is_opt_in(self):
+        feed = gtfs_realtime_pb2.FeedMessage()
+        feed.header.gtfs_realtime_version = "2.0"
+        feed.entity.add(id="e1").trip_update.trip.trip_id = "t1"
+        raw = feed.SerializeToString()
+        folder = collect(self.session(raw), "realtime", self.root)
+        self.assertFalse((folder / "feed.json").exists())
+        self.assertEqual((folder / "feed.pb").read_bytes(), raw)
+        self.assertEqual(json.loads((folder / "metadata.json").read_text())["entity_count"], 1)
+
+    def test_vehicle_positions_snapshot(self):
+        feed = gtfs_realtime_pb2.FeedMessage()
+        feed.header.gtfs_realtime_version = "2.0"
+        feed.header.timestamp = 1765800000
+        for i in range(2):
+            vehicle = feed.entity.add(id=f"v{i}").vehicle
+            vehicle.trip.trip_id = f"t{i}"
+            vehicle.position.latitude = -33.87
+            vehicle.position.longitude = 151.21
+        raw = feed.SerializeToString()
+        session = self.session(raw)
+        folder = collect(session, "vehiclepos", self.root)
+        self.assertEqual(session.get.call_args.args[0],
+                         "https://api.transport.nsw.gov.au/v1/gtfs/vehiclepos/buses")
+        self.assertEqual(folder.parents[2].name, "gtfs_vehiclepos")
+        self.assertEqual((folder / "feed.pb").read_bytes(), raw)
+        metadata = json.loads((folder / "metadata.json").read_text())
+        self.assertEqual(metadata["kind"], "vehiclepos")
+        self.assertEqual(metadata["source_url"], URLS["vehiclepos"])
+        self.assertEqual(metadata["entity_count"], 2)
+        self.assertEqual(metadata["feed_timestamp"], 1765800000)
+
+    def run_cli(self, *args):
+        env = {k: v for k, v in os.environ.items() if k != "TFNSW_API_KEY"}
+        return subprocess.run([sys.executable, str(INGEST), *args, "--output", str(self.root)],
+                              capture_output=True, text=True, env=env)
+
+    def test_cli_accepts_vehiclepos_polling_but_not_static_polling(self):
+        accepted = self.run_cli("vehiclepos", "--interval", "60")
+        self.assertEqual(accepted.returncode, 2)
+        self.assertIn("TFNSW_API_KEY", accepted.stderr)  # passed validation, stopped at missing key
+        rejected = self.run_cli("static", "--interval", "60")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("--interval requires", rejected.stderr)
 
     def test_invalid_payload_never_publishes_manifest(self):
         with self.assertRaises(Exception):

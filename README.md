@@ -1,33 +1,60 @@
-# Where's The Bus — initial ingestion
+# Where's The Bus
 
-Local ingestion for the Sydney Bus Reliability data engineering project:
-**TfNSW → Python → raw Bronze snapshots**. Python 3.10+.
+Find where on each Sydney bus route delays build up (stop-to-stop segments) and
+show it on a map. It is also a learning project for data lake, PySpark, Databricks,
+Delta/medallion architecture and Snowflake.
+
+## Architecture (planned)
+
+```text
+TfNSW APIs ──Python──▶ Data lake Bronze (raw .zip/.pb, unchanged)
+   ──PySpark/Databricks──▶ Silver Delta (typed GTFS, per-stop observations)
+   ──▶ Gold Delta (delay added per segment by route/direction/hour/day type)
+   ──▶ Snowflake (serving) ──▶ .NET API (GeoJSON) ──▶ React + TypeScript map
+```
+
+| Folder       | Purpose                                   | Status   |
+|--------------|-------------------------------------------|----------|
+| `ingestion/` | Python collectors writing Bronze snapshots | Built    |
+| `pipelines/` | PySpark / Databricks Bronze→Silver→Gold    | Planned  |
+| `warehouse/` | Snowflake DDL and loads                    | Planned  |
+| `api/`       | .NET Web API                               | Planned  |
+| `web/`       | React + TypeScript map                     | Planned  |
+
+# Ingestion
+
+Python 3.10+. Commands below run from the repository root.
 
 ## Run locally
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r ingestion/requirements.txt
 
 # Try synthetic realtime data first; no API key or network needed.
-python ingest.py demo
+python ingestion/ingest.py demo
 
 # Set this locally; don't commit or share your key.
 export TFNSW_API_KEY='your-key'
-python ingest.py static
-python ingest.py realtime
+python ingestion/ingest.py static       # timetable bundle (~100 MB), daily
+python ingestion/ingest.py realtime     # trip updates (stop-level delays)
+python ingestion/ingest.py vehiclepos   # vehicle GPS positions
 
 # Optional continuous collection; Ctrl+C stops it.
-python ingest.py realtime --interval 60
+python ingestion/ingest.py realtime --interval 60
+
+# Tests
+(cd ingestion && python -m unittest discover -s tests)
 ```
 
 Register an application in the [TfNSW Open Data portal](https://opendata.transport.nsw.gov.au/)
 and enable access to **Public Transport - Timetables - For Realtime** and
-**Public Transport - Realtime Trip Update**. The client uses `Authorization: apikey <key>`.
+**Public Transport - Realtime Trip Update** and
+**Public Transport - Realtime Vehicle Positions**. The client uses `Authorization: apikey <key>`.
 Check your application's rate limits before choosing a polling interval.
-The static feed should usually run once daily via a scheduler; realtime can run
-every minute while collecting history. Each command also works as a one-shot scheduled job.
+The static feed should usually run once daily via a scheduler; realtime and vehiclepos
+can run every minute while collecting history. Each command also works as a one-shot scheduled job.
 
 ## Output
 
@@ -38,17 +65,22 @@ data/bronze/
     metadata.json
   gtfs_realtime/date=YYYY-MM-DD/hour=HH/<snapshot_id>/
     feed.pb
-    feed.json
+    feed.json        # only with --json
+    metadata.json
+  gtfs_vehiclepos/date=YYYY-MM-DD/hour=HH/<snapshot_id>/
+    feed.pb
+    feed.json        # only with --json
     metadata.json
 ```
 
 `--output /your/path` changes the destination. Demo data goes under `data/demo/`.
 Partitions and collection timestamps use UTC. Raw ZIP/protobuf files are retained
-unchanged so future transformations can replay them. The static bundle may contain
-operator ZIPs; this step inventories the outer archive without extracting tables.
+unchanged so future transformations can replay them. The static bundle has so far been
+flat GTFS tables (including `shapes.txt`), but may contain operator ZIPs; this step inventories the outer archive without extracting tables.
 It checks ZIP structure, not full GTFS table semantics or nested archive integrity.
 
-Realtime JSON is a readable protobuf decoding, retaining trip-level cancellations,
+`--json` adds a readable protobuf decoding. It is off by default because it is
+much larger than `feed.pb`; Silver should decode the protobuf directly. The JSON is retaining trip-level cancellations,
 deleted entities, stop updates, and optional-field presence. Protobuf JSON represents
 64-bit integers (including timestamps) as strings; absent fields remain absent.
 A missing delay is different from an explicit zero delay.
@@ -67,7 +99,7 @@ Re-running creates another snapshot: there is no exactly-once ingestion guarante
 
 ## What comes next
 
-This is an ingestion starter, not the Silver transformation or Azure deployment.
+Ingestion does not cover the Silver transformation or Azure deployment.
 Next, extract static operator tables and turn realtime entities into typed Parquet
 observations, then join using feed/operator identity, trip, service date, and stop
 sequence. Keep GTFS service-day times beyond 24:00 and Australia/Sydney timezone
@@ -81,7 +113,7 @@ on-time percentages are calculated here.
 ## Checks
 
 ```sh
-python -m unittest discover -s tests -v
+(cd ingestion && python -m unittest discover -s tests -v)
 ```
 
 Tests use synthetic protobufs and mocked HTTP responses. Live TfNSW access requires
