@@ -250,13 +250,18 @@ are collected, and note the last-prediction lag described above.
 
 ```text
 Gold (Delta) --python pipelines/run.py export--> data/serving/wheresthebus.db (SQLite)
-             --> api/  ASP.NET Core minimal API (.NET 10), IDelayStore -> SqliteDelayStore
+             --> api/  ASP.NET Core minimal API (.NET 10), IDelayStore -> EfDelayStore (EF Core + LINQ)
              --> web/  Vite + React + TypeScript + MapLibre GL (OpenFreeMap basemap, no key)
 ```
 
 The SQLite file stands in for the serving warehouse (Snowflake later): the API never
 reads Delta files. Its schema is `contracts/serving-schema.sql`, used by both the
 Python export and the API tests. The export writes to a temporary file and swaps it in.
+
+The API queries it with LINQ through a read-only EF Core `DbContext` (no change tracking,
+no migrations, since the export owns the schema), so request values reach SQLite only as
+parameters. A test captures the generated SQL to check this, and a missing export
+returns a 503 hint without revealing server paths.
 
 ## Run
 
