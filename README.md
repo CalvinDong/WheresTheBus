@@ -97,6 +97,29 @@ Every successful poll has its own snapshot ID, even when the source bytes repeat
 This preserves collection history; use the SHA-256 for downstream content deduplication.
 Re-running creates another snapshot: there is no exactly-once ingestion guarantee.
 
+## Synthetic data with known hotspots
+
+`synthetic.py` builds realistic trip-update snapshots from a real static bundle,
+with extra delay planted on a few stop-to-stop segments, so later layers can be
+checked against a known answer.
+
+```sh
+python ingestion/synthetic.py data/bronze/gtfs_static/<...>/feed.zip \
+  --date 2026-12-16 --route 333 --route 370 --start 06:00 --end 10:00 --seed 42
+```
+
+Output goes to `data/synthetic/run=<id>/`: Bronze-format `gtfs_realtime` snapshots
+(same layout and metadata as real collection) plus `ground_truth.json` listing the
+hotspots (route, from/to stop, extra seconds, and whether they apply only in peak
+hours, 07-10 and 16-19 local). The same seed and inputs reproduce identical snapshots.
+
+How the simulation works: each trip gets a random starting delay, small random noise
+per segment and the hotspot's extra delay. Stops already passed report the actual
+delay; later stops carry the latest delay forward as a prediction, never earlier
+than the feed time. Bronze partitions use collection time; the simulated time is
+the feed header timestamp. Limits: the window must fall within one calendar day,
+and only trip updates (not vehicle positions) are generated.
+
 ## What comes next
 
 Ingestion does not cover the Silver transformation or Azure deployment.
