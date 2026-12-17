@@ -196,7 +196,8 @@ with history: Bronze lists every snapshot, and `segment_delay` is fully re-aggre
 
 Known limitations (details in the [learning plan](docs/learning-plan.md#what-the-real-data-revealed)):
 
-- Silver runs out of memory on real backlogs with the default 4 GB driver and 120-payload chunks.
+- Real backlogs don't fit in the default 4 GB driver. Bronze runs out of memory loading a single
+  peak hour, and Silver does on smaller loads. A smaller `chunk_size` alone does not fix this.
 - One unsupported static bundle blocks every later run.
 - If you rebuild Silver, delete Gold's tables too, or Gold will skip data.
 - `geojson` can draw an outdated route shape when there are several timetable versions.

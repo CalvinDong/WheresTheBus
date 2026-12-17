@@ -32,8 +32,13 @@ section.
 
 **Start here**
 
-- [ ] Expose `chunk_size` on the command line with a safe default, then process the backlog and
-      export (1, 4). Nothing else can be checked on real data until this works.
+Memory comes first, because little else can be checked on real data until the backlog runs (1, 4).
+It takes three steps, and the first alone is not enough:
+
+- [ ] Expose `chunk_size` on the command line, validated, with a measured default
+- [ ] Load Bronze payloads in batches
+- [ ] Find out why Silver still runs out of memory at peak, and fix it
+- [ ] Then process the backlog and export
 
 **Collection**
 
@@ -66,10 +71,17 @@ Ordered by how much each one matters.
 
 ### 1. The pipeline cannot process your backlog with default settings
 
-`run.py all` on 44 real afternoon snapshots fails with `java.lang.OutOfMemoryError: Java heap space`
-at the `localCheckpoint` in
-[decode_trip_update_batch](../pipelines/wtb/silver_realtime.py#L295). The default chunk is 120
-payloads, and about 1,500 are waiting.
+About 1,500 payloads are waiting, and there are at least three places where they run out of memory
+(`java.lang.OutOfMemoryError: Java heap space`). Tested one real hour at a time, with 4 GB:
+
+| Failure | Where | Seen with | What helped in a scratch copy |
+|---|---|---|---|
+| Decoded chunk too big | [decode_trip_update_batch](../pipelines/wtb/silver_realtime.py#L295) | An evening hour: 116 payloads of 2.7 MB | Chunks of 10: the hour completed |
+| All pending payloads written at once | [load_payloads](../pipelines/wtb/bronze.py#L80) | The peak hour: 109 payloads of 8.8 MB, failing before Silver starts | Batches of 20: Bronze completed |
+| Materialising a chunk, before decoding | [process](../pipelines/wtb/silver_realtime.py#L325) | The peak hour, with both changes above | **Not solved.** The third chunk of 10 failed. Chunks of 1 ran 19 times without failing, about 5x slower, before the test was stopped |
+
+The full backlog has never been processed, so there may be further limits. An earlier, smaller test
+on 44 afternoon snapshots compared settings for the first failure:
 
 | Settings, same 44 snapshots | Result | Silver realtime |
 |---|---|--:|
@@ -78,9 +90,9 @@ payloads, and about 1,500 are waiting.
 | `WTB_DRIVER_MEMORY=8g` | Works | 112 s |
 | 4 GB, `chunk_size=10` | Works | 150 s |
 
-Smaller chunks are the real fix. 8 GB was only tested on 44 payloads, and a full chunk is almost
-three times that. `chunk_size` is an argument of `silver_realtime.run`, but the command line does not
-expose it yet.
+That test alone made smaller chunks look like the whole fix, and the peak hour showed they are not.
+8 GB was only tested on those 44 payloads. `chunk_size` is an argument of `silver_realtime.run`, but
+the command line does not expose it yet.
 
 *Lesson:* "bounded memory" is a claim to test with peak-sized real data.
 
@@ -198,13 +210,14 @@ is done.
 
 **Done when:** the work is on GitHub and you can afford 30 days of collection.
 
-### Phase 1: Understand it (1 week)
+### Phase 1: Understand it (1–2 weeks)
 
 *You'll learn:* jobs, stages, shuffles, the Delta log.
 
 - [ ] Read [architecture](architecture.md) with the code open
 - [ ] Do all 18 [exercises](data-engineering-concepts.md#how-to-use-the-exercises)
-- [ ] Expose `chunk_size` on the command line
+- [ ] Work through the [three memory failures](#1-the-pipeline-cannot-process-your-backlog-with-default-settings),
+      testing each fix on the peak hour
 - [ ] Process the backlog with the Spark UI open at `localhost:4040`, then export
 - [ ] Open a `_delta_log` JSON file and explain every entry
 - [ ] Answer the [questions below](#check-your-understanding) without looking

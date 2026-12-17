@@ -159,7 +159,8 @@ Table maintenance you will be asked about:
 | Bronze | The same bytes inside compressed Parquet | 28 MB |
 | Silver | 1.48 million decoded rows as columns | 12 MB |
 
-Silver is *more* usable and five times smaller.
+Silver is five times smaller than the raw protobuf and far easier to query. The comparison flatters
+it, though: gzip alone would shrink the protobuf to about 17 MB, and Silver keeps only some fields.
 
 **The classic mistake.** The small files problem. Every poll here creates its own folder and files,
 and there are over 7,600 files under `data/` after about a day and a half. Listing and opening files
@@ -848,8 +849,10 @@ When a job is slow or dies, look in this order:
 - A default chunk of 120 payloads is therefore at least 8 million rows, and more at peak.
 - `localCheckpoint` materialises them inside a 4 GB JVM.
 
-Cutting the cores to 2 didn't help on the test sample. Cutting the chunk to 10 did. **Make the unit
-of work smaller before making the machine bigger.**
+Cutting the cores to 2 didn't help on the first test sample. Cutting the chunk to 10 did, but that
+wasn't the whole fix: on the peak hour Bronze runs out of memory before Silver starts, and with
+Bronze batched, chunks of 10 still failed in Silver. **Make the unit of work smaller before making
+the machine bigger, and test it on peak data.**
 
 There is mild skew too: the busiest route has 260 samples against an average of 44.
 
@@ -1024,13 +1027,15 @@ wrong.
 
 <details><summary>Example answer</summary>
 
-"I built a lakehouse that finds where Sydney buses lose time. It polls GTFS-realtime feeds and keeps
-the raw protobuf, then PySpark and Delta turn predictions into inferred arrivals and delay per
-stop-to-stop stretch, served through an API to a map. Every step is idempotent, and I tested it with
-synthetic data with planted hotspots. On real data I found the ranking was driven by minute-rounded
-timetables, and that the share of measurements taken from a single poll, which are mostly forecasts,
-depended on polling rate: 35% at 60 seconds against 14% at 30. It taught me that passing tests and trustworthy data are different
-things. Next I'm adding quality gates and orchestration."
+"I'm learning data engineering through a lakehouse project on where Sydney buses lose time, built
+with an AI coding assistant. It polls GTFS-realtime feeds and keeps the raw protobuf, then PySpark
+and Delta turn predictions into inferred arrivals and delay per stop-to-stop stretch, served through
+an API to a map. The batch layers are designed for safe retries and tested on synthetic data with
+planted hotspots. An AI-assisted review on real data showed that the ranking is skewed by
+minute-rounded timetables and that many arrivals are really forecasts, so passing tests didn't mean
+trustworthy data. Next are quality gates and orchestration."
+
+Say which parts you did yourself, and only describe findings as yours once you have reproduced them.
 </details>
 
 ---
@@ -1073,7 +1078,8 @@ Definitions are in the [glossary](data-engineering-concepts.md#glossary).
 
 ## Interview questions
 
-Answer aloud first. Each answer points at evidence you have in this repo.
+Answer aloud first. The answers use this repo as an example. Much of it was built and reviewed with an
+AI assistant, so reproduce a result before presenting it as your own work.
 
 <details><summary>1. OLTP or OLAP: what's the difference?</summary>
 
@@ -1083,7 +1089,8 @@ lookups.
 
 <details><summary>2. Why Parquet?</summary>
 
-Columnar reads, compression and skipping by statistics. Silver is a fifth of the protobuf's size.
+Columnar reads, compression and skipping by statistics. The main win is reading less per query.
+(Silver is about 1.5 times smaller than gzipped protobuf, with fewer fields.)
 </details>
 
 <details><summary>3. What does Delta add to Parquet?</summary>
@@ -1130,7 +1137,8 @@ Fan-out from a non-unique join key. Joining on part of the stretch key added 5.5
 
 <details><summary>11. How do you make a pipeline idempotent?</summary>
 
-Deterministic keys, MERGE or partition overwrite, and completion recorded last, as in every stage here.
+Deterministic keys, MERGE or partition overwrite, and completion recorded last. The batch layers here
+do this for retries. Ingestion isn't idempotent, and Gold's saved state breaks if Silver is rebuilt.
 </details>
 
 <details><summary>12. Can you get exactly-once?</summary>
@@ -1159,7 +1167,8 @@ expensive part.
 <details><summary>16. A Spark job runs out of memory. What do you do?</summary>
 
 Find the stage, check row multiplication, skew and collects, shrink the unit of work, and only then
-add memory. Chunks of 10 fixed it on this project's test sample.
+add memory. Then test at peak: chunks of 10 worked on this project's evening data and still failed
+on its busiest hour, where Bronze needs batching too.
 </details>
 
 <details><summary>17. How do you know a pipeline is healthy?</summary>
@@ -1180,8 +1189,9 @@ without measuring, because here that damages quality.
 
 <details><summary>20. Tell me about a data quality problem you found.</summary>
 
-11 of the top 20 "worst stretches" were scheduled at 0 seconds because timetables round to the
-minute. All the tests passed.
+An AI-assisted review of this project found that 11 of the top 20 "worst stretches" were scheduled
+at 0 seconds, because timetables round to the minute. All the tests passed. Reproduce it with SQL
+before telling it as your story, and credit how it was found.
 </details>
 
 ## Further reading
