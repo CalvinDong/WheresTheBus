@@ -4,6 +4,7 @@ What this repo teaches, shown in its own code, and what it does not teach yet.
 
 See [architecture](architecture.md) for how the pieces fit and the [learning plan](learning-plan.md)
 for what to do next.
+New or rusty on the fundamentals? Start with the [crash course](data-engineering-crash-course.md).
 
 ## Contents
 

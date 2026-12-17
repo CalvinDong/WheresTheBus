@@ -24,6 +24,7 @@ TfNSW APIs ──Python──▶ Data lake Bronze (raw .zip/.pb, unchanged)
 
 ## Documentation
 
+- **Start here:** [Data engineering crash course](docs/data-engineering-crash-course.md): the fundamentals, with SQL exercises on this project's data
 - [Architecture](docs/architecture.md): how it works, a real trip traced end to end, data dictionary
 - [Data engineering concepts](docs/data-engineering-concepts.md): what this repo teaches, with exercises, and what it doesn't
 - [Learning plan](docs/learning-plan.md): known problems in the real data, and what to build next
