@@ -7,8 +7,20 @@ Background: [architecture](architecture.md) and
 
 > Measured on 17 Dec 2026 at commit `0c0b012`. Experiments ran on scratch copies.
 
+## Start here
+
+1. **Back up `data/bronze/`.** It isn't in Git and the API can't replay the past.
+2. **Work through the [crash course](data-engineering-crash-course.md).** Do its
+   [SQL exercises](data-engineering-crash-course.md#5-sql-refresher) before reprocessing any data,
+   because the answers match the current database.
+3. **Understand the code:** [architecture](architecture.md), then the
+   [break-it exercises](data-engineering-concepts.md#how-to-use-the-exercises).
+4. **Then write code,** starting with the memory fixes under
+   [to pick up in a future session](#to-pick-up-in-a-future-session).
+
 ## Contents
 
+- [Start here](#start-here)
 - [Where you are](#where-you-are)
 - [To pick up in a future session](#to-pick-up-in-a-future-session)
 - [What the real data revealed](#what-the-real-data-revealed)
@@ -30,7 +42,7 @@ That gap between correct code and correct data is much of what data engineering 
 Noted on 17 Dec 2026 and deliberately not fixed yet. The numbers refer to the findings in the next
 section.
 
-**Start here**
+**Memory**
 
 Memory comes first, because little else can be checked on real data until the backlog runs (1, 4).
 It takes three steps, and the first alone is not enough:
