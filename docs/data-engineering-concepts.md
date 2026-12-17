@@ -698,7 +698,9 @@ data, which is the point of a contract.
   partitions for joins, groups and windows). Each stage runs one **task** per partition.
 - `local[*]` puts the driver and executor in one JVM, which shares `spark.driver.memory` (4 GB here).
 - `localCheckpoint(eager=True)` runs the plan now and keeps the result. The repo uses it to freeze
-  "what is new" before writing, and it is also where the real-data out-of-memory error happens.
+  "what is new" before writing. Keeping results costs memory: two of the three
+  [out-of-memory failures on real data](learning-plan.md#1-the-pipeline-cannot-process-your-backlog-with-default-settings)
+  surface at a `localCheckpoint` in Silver, and the third at a write in Bronze.
 - `collect()` brings data to the driver. It is fine for a list of dates and dangerous for a table.
 - A Python UDF, like the protobuf decoder, moves rows out of the JVM and back. Prefer built-in
   functions where they exist.

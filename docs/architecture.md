@@ -475,7 +475,7 @@ Key: the stretch, `feed_version`.
 | Crash in the middle of a Silver chunk | The chunk is deleted and redone | Yes |
 | Crash during Gold | `_state` is not advanced, so the dates are redone | Yes |
 | Crash during export | The old database stays in place | Yes |
-| Chunk too large for memory | Silver fails, and fails again on every retry | No |
+| Backlog too large for memory | Bronze or Silver fails, and retrying with the same settings doesn't reliably help. A smaller chunk alone doesn't fix it at peak | No |
 | Unsupported static bundle | Every run fails before realtime is processed | No |
 | Silver rebuilt but Gold `_state` kept | Gold silently skips data | No |
 | Nobody runs the pipeline | The map is quietly out of date | No |
