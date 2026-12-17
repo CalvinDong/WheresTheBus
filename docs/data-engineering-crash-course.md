@@ -2,9 +2,12 @@
 
 A refresher on the fundamentals, using Where's The Bus as the running example.
 
-It assumes you can program and have used SQL, but are rusty. Allow about 3 hours including the
-exercises. Each module has the same four parts: **the idea**, **in this project**, **the classic
-mistake** and a **quick check**.
+It assumes you can program and have used SQL, but are rusty. Allow about 3 hours for Parts 1 to 5,
+including the exercises. Each of those modules has the same four parts: **the idea**, **in this
+project**, **the classic mistake** and a **quick check**.
+
+[Part 6](#part-6-technologies-in-depth) is optional and goes deeper into specific technologies, with a
+project for each.
 
 This course teaches the field. For what this repo's code does, see
 [data engineering concepts](data-engineering-concepts.md) and [architecture](architecture.md).
@@ -32,6 +35,14 @@ This course teaches the field. For what this repo's code does, see
 | | [14. Batch and streaming](#14-batch-and-streaming) | 8 |
 | | [15. Cloud, cost, security and governance](#15-cloud-cost-security-and-governance) | 10 |
 | **Putting it together** | [16. Designing a pipeline](#16-designing-a-pipeline) | 10 |
+| **Technologies (optional)** | [17. Local analytics: DuckDB](#17-local-analytics-duckdb) | 15 + project |
+| | [18. Warehouses: Snowflake and BigQuery](#18-warehouses-snowflake-and-bigquery) | 30 + projects |
+| | [19. Lakehouses: Databricks, Delta and Iceberg](#19-lakehouses-databricks-delta-and-iceberg) | 20 + project |
+| | [20. Transformation: dbt](#20-transformation-dbt) | 15 + project |
+| | [21. Orchestration and ingestion tools](#21-orchestration-and-ingestion-tools) | 15 + project |
+| | [22. Streaming: Kafka](#22-streaming-kafka) | 15 + project |
+| | [23. Cloud platform: storage, IAM and Terraform](#23-cloud-platform-storage-iam-and-terraform) | 15 + project |
+| | [Which tool would you choose?](#which-tool-would-you-choose) | 10 |
 | **Reference** | [Cheat sheet](#cheat-sheet), [interview questions](#interview-questions), [further reading](#further-reading) | |
 
 **Short on time?** Do 5, 6, 9 and 11. They matter in every data engineering job, whatever the tools.
@@ -1036,6 +1047,1096 @@ minute-rounded timetables and that many arrivals are really forecasts, so passin
 trustworthy data. Next are quality gates and orchestration."
 
 Say which parts you did yourself, and only describe findings as yours once you have reproduced them.
+</details>
+
+---
+
+# Part 6: Technologies in depth
+
+Parts 1 to 5 are the ideas, and they outlast any product. This part is about the products: how they
+work inside, what they cost, when to use them, and a project to get your hands on each.
+
+| Project | Module | Hours | Cost | Status of the steps here |
+|---|---|--:|---|---|
+| A. Reconcile Spark with DuckDB | 17 | 3-4 | Free | Starter and expected result tested |
+| B. A small Snowflake warehouse | 18 | 8-10 | 30-day trial | Not run: needs an account |
+| C. Bytes scanned in BigQuery | 18 | 3-4 | Free sandbox | Not run: needs an account |
+| D. One hour through Databricks | 19 | 6-8 | Free Edition | Not run: needs an account |
+| E. Star schema and history in dbt | 20 | 8-10 | Free | Starter and history step tested |
+| F. Guard an export with Dagster | 21 | 6-8 | Free | Starter and blocking check tested |
+| G. Replay GPS through Kafka | 22 | 6-8 | Free | Duplicate counts measured, Kafka not run |
+| H. A bucket as code | 23 | 4-6 | Free plan, or a few dollars | Not run: needs an account |
+
+**Suggested order: A → E → B → F**, about 25-32 hours. A and E teach the SQL and modelling that make
+the 30-day Snowflake trial worth starting. After those four, follow the job ads you're interested in.
+
+Each project gives you a starting point, steps, something to break, and a finish line. The middle is
+left for you. **What you can claim** assumes you did it yourself.
+
+Product limits were checked against official pages on 17 Dec 2026. Check again before you sign up.
+Descriptions of how products compare are general guidance, not benchmarks.
+
+### Set up the lab
+
+The projects share a folder next to the repo, so nothing here touches the repo, its `.venv` or your
+lake. The extracts are small (about 20 MB), so none of this needs the memory bugs fixed.
+
+From the repo root:
+
+```sh
+export REPO="$PWD"
+mkdir -p ../wtb-tech-lab
+cd ../wtb-tech-lab
+uv venv --no-project --python 3.11 .venv
+uv pip install --python .venv/bin/python "duckdb==2.0.1"
+```
+
+Save this as `make_extracts.py` in the lab folder:
+
+```python
+import sys
+import zipfile
+from pathlib import Path
+
+import duckdb
+
+lake, landing = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+out = Path("extracts")
+out.mkdir(exist_ok=True)
+
+db = duckdb.connect()
+db.execute("INSTALL delta")
+db.execute("LOAD delta")
+tables = {
+    "observations": "gold/segment_observations",
+    "spark_delay": "gold/segment_delay",
+    "routes": "silver/routes",
+    "stop_updates": "silver/stop_time_updates",
+}
+for name, table in tables.items():
+    db.execute(f"COPY (SELECT * FROM delta_scan('{lake / table}')) TO '{out / name}.parquet' (FORMAT parquet)")
+
+bundles = sorted((landing / "gtfs_static").glob("*/*/*/feed.zip"))[:2]
+for version, bundle in enumerate(bundles, 1):
+    with zipfile.ZipFile(bundle) as archive:
+        (out / f"stops_v{version}.csv").write_bytes(archive.read("stops.txt"))
+
+for file in sorted(out.iterdir()):
+    print(file.name, f"{file.stat().st_size / 1e6:.1f} MB")
+```
+
+```sh
+.venv/bin/python make_extracts.py "$REPO/data/lakehouse" "$REPO/data/bronze"
+```
+
+It only reads your lake and landing files. The expected numbers below come from the 17 Dec 2026 data.
+
+dbt and Dagster collect anonymous usage statistics by default. Project F's setup turns Dagster's off.
+For dbt, run this in each terminal before using it:
+
+```sh
+export DBT_SEND_ANONYMOUS_USAGE_STATS=false DO_NOT_TRACK=1
+```
+
+## 17. Local analytics: DuckDB
+
+**What it is.** An analytical database that runs inside your process, like SQLite for OLAP. There is
+no server: you import it and query files.
+
+**How it works inside.**
+
+- **Columnar:** it reads only the columns a query needs.
+- **Vectorised:** it processes batches of about 2,000 values at a time, which keeps the CPU efficient.
+- **Parallel on one machine:** it uses all your cores, without a driver, executors or JVM.
+- **Larger than memory:** many operations spill to disk when they outgrow RAM.
+- **Pushdown:** filters and columns are pushed into Parquet, so row groups whose min/max can't match
+  are skipped.
+
+Layout decides how well that last point works. On this project's 1.48 million stop updates, filtering
+to one route scanned **29 of 29 row groups** in a shuffled copy and **1 of 29** in a copy sorted by
+route. It is the same idea as Snowflake's pruning and Delta's data skipping.
+
+**What drives cost.** The software is free, so the limits are one machine's memory, disk and cores.
+
+| Use it when | Avoid it when |
+|---|---|
+| The data fits on one machine | Many processes must write at once |
+| Developing and testing SQL | You need a shared, governed server |
+| A pipeline step over Parquet | The work needs a cluster |
+| Reconciling another system's output | An app needs high-concurrency point lookups |
+
+**How it compares.**
+
+| Tool | Shape | Pick it for |
+|---|---|---|
+| DuckDB | In-process SQL, OLAP | SQL over files on one machine |
+| Polars | In-process DataFrame library | Python pipelines written as expressions |
+| pandas | In-process DataFrame library | Small data and a huge ecosystem |
+| Postgres | Server, OLTP | Applications, serving, many small reads and writes |
+| Spark | Distributed engine | Work too big or too slow for one machine |
+
+**What interviewers ask.**
+
+<details><summary>When would you choose DuckDB over Spark?</summary>
+
+When it fits on one machine, which is more often than people assume. It starts faster, costs less and
+is simpler to debug. Spark earns its complexity with scale or an existing platform.
+</details>
+
+<details><summary>Can you query a Delta table by globbing its Parquet files?</summary>
+
+Not safely. The folder can hold files that the log has removed, so you'd read deleted or duplicate
+rows. Use a reader that understands the log, such as `delta_scan`.
+</details>
+
+### Project A: Reconcile Spark with DuckDB
+
+**Goal:** rebuild `gold/segment_delay` in SQL and prove that it matches Spark's, row for row. Checking
+one engine against another is how real migrations are signed off.
+
+**Start:** open a SQL session with Python.
+
+```python
+import duckdb
+
+db = duckdb.connect("lab.duckdb")
+print(db.execute("SELECT quality, count(*) FROM 'extracts/observations.parquet' GROUP BY ALL").fetchall())
+```
+
+**Steps.**
+
+1. Write the aggregate from scratch: samples, median, p90 and mean at the four rollup levels.
+2. Full-join it to `extracts/spark_delay.parquet` on the whole key.
+3. Count rows only on the left, only on the right, and different for each measure.
+4. Write two copies of `stop_updates`, one shuffled and one sorted by `route_id`, with
+   `ROW_GROUP_SIZE 50000`. Compare `EXPLAIN ANALYZE` for a one-route filter.
+
+<details><summary>Hint: the medians don't match</summary>
+
+Which median is it? Interpolating (`quantile_cont`) and picking an actual value (`quantile_disc`) are
+different definitions. The first disagrees with Spark on 5,448 rows here.
+</details>
+
+<details><summary>Hint: half the rows are missing from the join</summary>
+
+`hour` is NULL on rollup rows. Compare it with `IS NOT DISTINCT FROM`. A plain `=` matches only 31,660.
+</details>
+
+**Break it:** remove the `implausible` filter and see which check notices first.
+
+**Done when:** all 63,132 rows match on samples, median and p90, with the mean equal to within rounding.
+
+**What you can claim:** "I reimplemented a Spark aggregate in DuckDB and reconciled it exactly,
+including percentile definitions and null keys."
+
+## 18. Warehouses: Snowflake and BigQuery
+
+**What a warehouse is.** A managed SQL database built for analytics. You bring tables and queries. It
+handles files, statistics, concurrency, security and recovery. Modern ones **separate storage from
+compute**, so you can keep a lot of data cheaply and pay for compute only while you use it.
+
+### Snowflake in depth
+
+```mermaid
+flowchart TD
+    CS["Cloud services<br/>login, optimiser, metadata"]
+    CS --> W1["Load warehouse<br/>X-Small"]
+    CS --> W2["Transform warehouse<br/>Medium"]
+    CS --> W3["BI warehouse<br/>Small"]
+    W1 --> S[("Shared storage<br/>micro-partitions")]
+    W2 --> S
+    W3 --> S
+```
+
+**The three layers.**
+
+- **Storage:** compressed, columnar data on cloud object storage, managed by Snowflake.
+- **Virtual warehouses:** the compute. A "warehouse" is a cluster you can start, stop and resize, and
+  it holds no data. Several can read the same table without slowing each other down.
+- **Cloud services:** the brain, which handles metadata, optimisation, transactions and access control.
+
+**Micro-partitions and pruning.** Tables are split automatically into
+[micro-partitions of 50-500 MB uncompressed](https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions),
+each with the range of values per column. A filter lets Snowflake skip partitions that can't match.
+Three consequences:
+
+- Load order matters, because data loaded by date prunes well on date.
+- A table of a few megabytes is one partition, so there's nothing to prune.
+- A clustering key re-sorts in the background **and costs credits**, so it suits very large tables
+  with a consistent filter.
+
+**Scaling up or out.**
+
+| Problem | Action |
+|---|---|
+| One query is slow and spills to disk | Scale **up** to a larger size |
+| Many queries are queued | Scale **out** with a multi-cluster or separate warehouse |
+| One query scans everything | Neither. Fix the filter or the layout |
+
+Each size up doubles the rate. On
+[Gen1](https://docs.snowflake.com/en/user-guide/warehouses-overview), X-Small is 1 credit an hour,
+Small 2 and Medium 4. New warehouses default to
+[Gen2 where it's available](https://docs.snowflake.com/en/user-guide/warehouses-gen2), which has
+different rates and turns on Query Acceleration, a feature billed separately.
+
+**Three kinds of caching.**
+
+| Cache | What it reuses | Lasts |
+|---|---|---|
+| [Query result](https://docs.snowflake.com/en/user-guide/querying-persisted-results) | The exact result, with no warehouse compute | 24 hours, extended on reuse up to 31 days |
+| Warehouse | Table data on the cluster's local disk | Until it suspends |
+| Metadata | Counts, minimums and maximums | Always maintained |
+
+**Features to know by name.**
+
+| Feature | What it does | The catch |
+|---|---|---|
+| Stage and `COPY INTO` | Bulk load from files, remembering what it loaded | Load history expires, so it isn't permanent deduplication |
+| Snowpipe | Loads files as they arrive | Billed separately |
+| [Stream](https://docs.snowflake.com/en/user-guide/streams-intro) | An offset into a table's changes, like Gold's `_state` | Goes stale if not consumed within retention |
+| Task | Scheduled or triggered SQL | Keeps spending until you suspend it |
+| Dynamic table | You declare a query and a target lag, and it refreshes | Less control, and refresh costs |
+| [Time Travel](https://docs.snowflake.com/en/user-guide/data-time-travel) | Query or restore the past | 1 day by default, up to 90 on Enterprise |
+| Zero-copy clone | An instant copy that shares storage | Costs storage as it diverges |
+| VARIANT | Semi-structured values such as JSON | Type the important fields |
+| Roles | Privileges go to roles, and roles to users | Don't work as ACCOUNTADMIN |
+
+Keys are a trap: on standard tables, primary, unique and foreign keys are **not enforced**. Only
+`NOT NULL` is. You still need the uniqueness test from exercise 8.
+
+**What drives cost.** Warehouse running time × size, then storage including Time Travel, then
+serverless features. Each start bills
+[at least 60 seconds](https://docs.snowflake.com/en/user-guide/cost-understanding-compute). The big
+levers are auto-suspend, separate warehouses by workload, resource monitors and reading less.
+
+| Use it when | Avoid it when |
+|---|---|
+| Analysts and engineers share SQL tables | An app needs millisecond single-row transactions |
+| Workloads need isolating from each other | The data is small and one person uses it |
+| You want very little infrastructure work | The work is mostly custom code over raw files |
+
+### BigQuery in depth
+
+**The big difference: there is no warehouse to start.** You submit SQL and Google assigns *slots*
+(units of compute). On-demand pricing charges for **bytes processed**, and capacity pricing for slots.
+
+- `SELECT *` costs money, because it reads every column.
+- On a table that isn't clustered,
+  [`LIMIT` doesn't reduce what you pay](https://docs.cloud.google.com/bigquery/docs/best-practices-costs).
+- A dry run shows the bytes before you spend them.
+- **Partition** on the main date or range filter, then **cluster** on the next most common filters.
+- On-demand queries bill a [minimum of 10 MB per table referenced](https://cloud.google.com/bigquery/pricing).
+- Nested and repeated fields are normal, and can avoid joins.
+
+### How warehouses compare
+
+| | Snowflake | BigQuery | Redshift | Microsoft Fabric Warehouse |
+|---|---|---|---|---|
+| You manage | Warehouse sizes | Almost nothing, or slots | A cluster, or serverless limits | A shared capacity |
+| You pay for | Credits while running | Bytes or slots | Nodes or serverless capacity | Capacity units |
+| Layout levers | Load order, clustering | Partitioning, clustering | Sort and distribution keys | Largely automatic |
+| Natural home | Any of the three clouds | Google Cloud | AWS | Azure and Power BI |
+| Classic surprise | A warehouse left running | One huge scan | Skew from a poor distribution key | One workload starving the capacity |
+
+Fabric has no project here because its
+[60-day trial isn't guaranteed](https://learn.microsoft.com/en-us/fabric/fundamentals/fabric-trial)
+and normally needs a work or school account. Take it on if the ads you read ask for it. The ideas
+transfer.
+
+**What interviewers ask.**
+
+<details><summary>Explain Snowflake's architecture.</summary>
+
+Shared storage, independent compute clusters and a services layer. Then say why it matters: workloads
+are isolated, compute can stop, and there is one copy of the data.
+</details>
+
+<details><summary>A Snowflake query is slow. What do you check?</summary>
+
+The query profile: partitions scanned against the total, exploding joins, spill, then queueing. Only
+spill argues for a bigger size, and only queueing for more clusters.
+</details>
+
+<details><summary>The bill doubled. Where do you look?</summary>
+
+Credits by warehouse and by day, then queries by time and user, idle time, new tasks and serverless
+features. In BigQuery, bytes processed by query and user.
+</details>
+
+<details><summary>How would you load changes incrementally in Snowflake?</summary>
+
+A stream with a task that MERGEs, or a dynamic table if a target lag is enough. Mention staleness and
+idempotency.
+</details>
+
+### Project B: A small Snowflake warehouse
+
+**Not run:** this needs an account. The [trial](https://docs.snowflake.com/en/user-guide/admin-trial-account)
+is 30 days or US$400 of credits, whichever ends first, with no card required. Do projects A and E
+before you sign up.
+
+**Goal:** load Gold, model it, and explain what each query cost.
+
+**Start:** create a budget limit before anything else.
+
+```sql
+-- Snowflake
+USE ROLE ACCOUNTADMIN;
+CREATE RESOURCE MONITOR wtb_limit WITH CREDIT_QUOTA = 20
+  TRIGGERS ON 80 PERCENT DO NOTIFY
+           ON 100 PERCENT DO SUSPEND;
+CREATE WAREHOUSE wtb_wh WITH WAREHOUSE_SIZE = 'XSMALL' AUTO_SUSPEND = 60 AUTO_RESUME = TRUE
+  INITIALLY_SUSPENDED = TRUE ENABLE_QUERY_ACCELERATION = FALSE
+  RESOURCE_MONITOR = wtb_limit;
+CREATE DATABASE wtb;
+```
+
+**Steps.**
+
+1. Create a `wtb_engineer` role with only what it needs, and work as that from here on.
+2. Upload `observations.parquet` and `routes.parquet` through Snowsight or a stage with `COPY INTO`.
+   Reconcile to 18,156 and 5,836 rows.
+3. Build `fact_segment_observation` with date, route and time-of-day dimensions, and test every key.
+4. Add a stream on the raw table and a `MERGE` that consumes it. Insert one row, run it twice and
+   explain the second result.
+5. Your tables are too small to show pruning, so use `SNOWFLAKE_SAMPLE_DATA.TPCH_SF100.ORDERS`. Run
+   `ALTER SESSION SET USE_CACHED_RESULT = FALSE`, then compare partitions scanned for a date range, the
+   same month written with `TO_CHAR(...)`, and no filter.
+6. Delete some rows, recover them with Time Travel, and find the credits you used in cost management.
+
+**Break it:** insert a duplicate key into a column declared `PRIMARY KEY`. Then suspend every task.
+
+<details><summary>Hint: the columns can't be found after loading Parquet</summary>
+
+Check the case. Snowflake upper-cases unquoted names and Parquet's are lower case. Look at
+`MATCH_BY_COLUMN_NAME`.
+</details>
+
+**Done when:** the totals reconcile, you have a table of query → partitions scanned → time, and you
+can state your credit use.
+
+**What you can claim:** "I built a small dimensional warehouse in a Snowflake trial, with roles,
+incremental merge and cost controls." Say *trial*. It isn't production experience.
+
+### Project C: Bytes scanned in BigQuery
+
+**Not run:** this needs a Google account. The
+[sandbox](https://docs.cloud.google.com/bigquery/docs/sandbox) is free and has sharp edges: **10 GiB
+of storage for the lifetime of the account, no DML (so no `MERGE`), and tables and partitions expire
+after 60 days.**
+
+**Goal:** predict what a query will scan before running it.
+
+**Start:** create a dataset `wtb`, upload `stop_updates.parquet` as `stop_updates`, then:
+
+```sql
+-- BigQuery
+CREATE TABLE wtb.stop_updates_partitioned
+PARTITION BY RANGE_BUCKET(stop_sequence, GENERATE_ARRAY(0, 150, 5))
+CLUSTER BY route_id
+AS SELECT * FROM wtb.stop_updates;
+```
+
+**Steps.**
+
+1. For each of these, write down your guess and then the validator's bytes: `SELECT *`, two columns,
+   `LIMIT 10`, and a `stop_sequence` filter on each table.
+2. Run them and compare bytes processed with bytes billed.
+3. Wrap the partition column in a function and see what happens to pruning.
+
+**Break it:** think through partitioning by `feed_date`, then doing this project in March 2027. What
+happens to December's partitions in a sandbox?
+
+<details><summary>Answer</summary>
+
+They are older than 60 days, so they expire. The table can load successfully and be empty. That's why
+the starter partitions on an integer.
+</details>
+
+**Done when:** you have a table of query → guessed → processed → billed, and can explain each gap.
+
+**What you can claim:** "I've used partitioning, clustering and dry runs to control BigQuery scan
+cost on a small dataset."
+
+## 19. Lakehouses: Databricks, Delta and Iceberg
+
+**What it is.** Warehouse behaviour (transactions, SQL, governance) over open files that several
+engines can read.
+
+```text
+Catalog        names, permissions, lineage      Unity Catalog, Glue, Polaris
+Table format   which files are the table        Delta, Iceberg
+File format    bytes                            Parquet
+Storage        objects                          S3, ADLS, Cloud Storage
+Engines        compute, interchangeable         Spark, Databricks SQL, Trino, DuckDB
+```
+
+**Delta inside.**
+
+- **The log:** each commit lists files added and removed. Readers replay it from the last checkpoint.
+- **Optimistic concurrency:** writers commit and fail or retry on a conflict. There is no table lock.
+- **Deletes and updates:** rewrite whole files (copy-on-write), or mark rows in **deletion vectors**
+  and tidy up later (merge-on-read).
+- **Data skipping:** file-level min/max values, improved by compaction, Z-order or liquid clustering.
+- **Maintenance:** `OPTIMIZE` compacts and `VACUUM` reclaims, which also limits how far back change
+  feeds and time travel reach.
+
+**Databricks is more than Spark.**
+
+| Piece | What it is | Roughly equivalent here |
+|---|---|---|
+| Unity Catalog | `catalog.schema.table`, permissions, lineage | Your path-based tables |
+| Volumes | Governed folders for files | `data/bronze/` |
+| Serverless or classic compute | Spark you don't, or do, configure | `local[*]` with 4 GB |
+| Lakeflow Jobs (formerly Workflows) | Scheduling and dependencies | You, typing `run.py all` |
+| Auto Loader | Incremental file ingestion | `register_snapshots` |
+| Lakeflow pipelines | Declarative tables with quality rules | Your Silver and Gold code |
+| SQL warehouse | Compute for SQL and BI | SQLite export, partly |
+| Photon | A faster native engine | The JVM engine |
+
+**What drives cost.** DBUs (a compute unit, priced by workload type), plus the cloud machines on
+classic compute, plus storage. Scheduled jobs are much cheaper on job compute than on an interactive
+cluster left running.
+
+| Use it when | Avoid it when |
+|---|---|
+| Heavy Python or Spark transformation | The team only writes SQL at modest scale |
+| Files, streaming and ML sit beside tables | Nobody can own a platform |
+| Open formats and several engines matter | One machine would do |
+
+**How it compares.**
+
+| Tool | What it is | Pick it for |
+|---|---|---|
+| Delta | Table format | Databricks and Spark-centred platforms |
+| Iceberg | Table format | Many engines and vendors. It tracks snapshots through manifests and can change partitioning without rewriting |
+| Trino | Query engine, with no storage | Interactive SQL across lakes and databases |
+| Athena | Managed Trino-style service on AWS | Occasional SQL over S3 |
+
+**What interviewers ask.**
+
+<details><summary>Databricks or Snowflake?</summary>
+
+They overlap heavily now. Decide by the team (code or SQL), the workloads, the existing platform and
+the operating effort. Then give your pick for the scenario.
+</details>
+
+<details><summary>How does Delta give ACID on object storage?</summary>
+
+Immutable data files, plus an ordered log whose commits are atomic, with conflict detection.
+</details>
+
+<details><summary>Delta or Iceberg?</summary>
+
+The same problem. Choose by which engines and catalog must write to it, not by feature lists.
+</details>
+
+### Project D: One hour through Databricks
+
+**Not run:** this needs an account. [Free Edition](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations)
+is serverless only, with quotas and restricted internet access, so upload files rather than calling
+TfNSW from it.
+
+**Goal:** a small Bronze → Silver → Gold that you write yourself, as governed tables. **Don't port the
+repo.** It assumes local paths and a configurable driver, and
+[serverless](https://docs.databricks.com/aws/en/compute/serverless/limitations) uses Spark Connect,
+without RDDs and several caching APIs.
+
+**Start:** create a volume and upload the `feed.pb` and `metadata.json` files from
+`data/bronze/gtfs_realtime/date=2026-12-16/hour=14/`. It's 41 snapshots and 6.5 MB. Keep each
+snapshot's folder, as the file names repeat. Then, in a notebook:
+
+```text
+%pip install gtfs-realtime-bindings
+```
+
+**Steps.**
+
+1. Bronze: read the files with `binaryFile` into a managed table.
+2. Silver: write a decoder UDF for `trip_id`, `stop_sequence` and `arrival_delay` only.
+3. Gold: the average delay by route. Don't infer arrivals, because this is about the platform.
+4. Make the second run add nothing.
+5. Schedule it as a job, then read `DESCRIBE HISTORY`, query an older version and open the lineage view.
+
+**Break it:** append twice, find it in the history, and restore the earlier version.
+
+**Done when:** a re-run adds 0 rows and you can show lineage from Gold back to Bronze.
+
+**What you can claim:** "I built a small medallion pipeline on Databricks Free Edition with Unity
+Catalog tables and a scheduled job."
+
+## 20. Transformation: dbt
+
+**What it is.** Software engineering for SQL. You write `SELECT` statements. dbt works out their
+order, creates the tables, tests them and documents them, all inside your warehouse or DuckDB.
+
+**How it works inside.**
+
+1. It reads every model and finds the `ref()` and `source()` calls.
+2. Those references form the DAG.
+3. It renders the Jinja templates into plain SQL.
+4. It wraps each `SELECT` in the DDL or DML for that model's materialisation.
+5. It runs them in order and records the results as artifacts.
+
+**What to know.**
+
+| Piece | Use |
+|---|---|
+| Layers | `staging` (one per source, rename and cast), `intermediate`, `marts` (facts and dimensions) |
+| Materialisations | View, table, incremental, ephemeral, snapshot |
+| Incremental strategies | Append, merge, delete+insert, insert overwrite, microbatch |
+| Data tests | A query that returns failing rows: unique, not null, relationships, your own |
+| Unit tests | Fixed input rows and expected output, for logic |
+| Contracts | Enforce a model's columns and types |
+| `dbt build` | Runs and tests in DAG order, skipping what's downstream of a failure |
+| State selection | Build only what changed, in CI |
+
+**Versions.** [dbt v2](https://docs.getdbt.com/blog/dbt-core-v2-is-here) is built on the newer Fusion
+foundations. `pip install dbt` gave 2.0.20 when tested, while `pip install dbt-duckdb` gave the older
+dbt Core 1.12. Many tutorials and workplaces are still on 1.x. The concepts are the same.
+
+**What drives cost.** The warehouse compute its SQL uses. Full rebuilds of big tables are the usual
+culprit.
+
+| Use it when | Avoid it when |
+|---|---|
+| Transformations are SQL in a warehouse | You need to extract from APIs |
+| Several people share models | The logic is naturally code, like decoding protobuf |
+| You want tests and lineage cheaply | You need low-latency event processing |
+
+**How it compares.** SQLMesh covers similar ground, with more built-in understanding of state and
+virtual environments. Databricks and Snowflake have native declarative options (Lakeflow pipelines,
+dynamic tables) that are simpler if you're committed to that platform.
+
+**What interviewers ask.**
+
+<details><summary>Why use ref() instead of the table name?</summary>
+
+It creates the dependency and resolves to the right schema in each environment.
+</details>
+
+<details><summary>When would you make a model incremental?</summary>
+
+When a full build is too slow or costly, and not before. Then define the unique key, the lookback for
+late data and how to full-refresh.
+</details>
+
+<details><summary>How does a dbt snapshot relate to SCD Type 2?</summary>
+
+It produces Type 2 rows by comparing the source at each run. It only sees changes that exist at run
+time, so it misses any between runs.
+</details>
+
+### Project E: Star schema and history in dbt
+
+**Goal:** tested marts from your observations, and a stop dimension with real history.
+
+**Start:** in the lab folder, give dbt its own environment.
+
+```sh
+uv venv --no-project --python 3.11 .venv-dbt
+uv pip install --python .venv-dbt/bin/python "dbt==2.0.20"
+mkdir -p wtb_dbt/models
+```
+
+Create these five files.
+
+`wtb_dbt/dbt_project.yml`
+
+```yaml
+name: wtb_lab
+config-version: 2
+profile: wtb_lab
+```
+
+`wtb_dbt/profiles.yml`
+
+```yaml
+wtb_lab:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: wtb.duckdb
+```
+
+`wtb_dbt/models/stg_observations.sql`
+
+```jinja
+select *
+from read_parquet('../extracts/observations.parquet')
+where quality <> 'implausible'
+```
+
+`wtb_dbt/models/stg_stops.sql`
+
+```jinja
+select stop_id, stop_name, stop_lat, stop_lon
+from read_csv('../extracts/stops_v{{ var("version", 1) }}.csv', header = true, all_varchar = true)
+```
+
+`wtb_dbt/models/schema.yml`
+
+```yaml
+models:
+  - name: stg_stops
+    columns:
+      - name: stop_id
+        data_tests: [not_null, unique]
+
+snapshots:
+  - name: dim_stop_history
+    relation: ref('stg_stops')
+    config:
+      unique_key: stop_id
+      strategy: check
+      check_cols: [stop_name, stop_lat, stop_lon]
+      hard_deletes: invalidate
+```
+
+Load the first timetable, then the second:
+
+```sh
+cd wtb_dbt
+../.venv-dbt/bin/dbt run --profiles-dir .
+../.venv-dbt/bin/dbt snapshot --profiles-dir .
+../.venv-dbt/bin/dbt run --profiles-dir . --select stg_stops --vars '{version: 2}'
+../.venv-dbt/bin/dbt snapshot --profiles-dir . --vars '{version: 2}'
+../.venv-dbt/bin/dbt test --profiles-dir . --vars '{version: 2}'
+cd ..
+```
+
+`dim_stop_history` should have **37,768 rows, 9 of them closed**: 7 renames and 2 removals.
+
+**Steps.**
+
+1. Predict those two numbers from module 6 before you query them.
+2. Build `dim_date`, `dim_route`, `dim_time_of_day` and `fact_segment_observation`.
+3. Test the fact's composite key and every relationship to a dimension.
+4. Build `mart_segment_delay` and reconcile it with Spark, as in project A.
+5. Make the fact incremental, and show that two runs equal one full refresh.
+
+**Break it:** join the fact to `dim_stop_history` as of each service date. Why does nothing match?
+
+<details><summary>Answer</summary>
+
+`dbt_valid_from` is when you *ran* the snapshot, not when the timetable changed, so every fact is
+earlier than every version. Snapshots can't recreate history they didn't witness. Build this
+dimension from the known version dates, or use a source timestamp.
+</details>
+
+**Done when:** `dbt build` passes, the mart reconciles, and your as-of join loses no facts.
+
+**What you can claim:** "I built and tested a star schema in dbt on DuckDB, including Type 2 history
+and an incremental model."
+
+## 21. Orchestration and ingestion tools
+
+### Orchestrators
+
+**How they work inside.** A scheduler decides what is due, an executor starts it somewhere, a metadata
+database records every state change, and a UI reads that database. Retries, history and backfills all
+come from that record.
+
+| | Airflow | Dagster |
+|---|---|---|
+| Centre of the model | Tasks: "run this" | Assets: "this table should exist" |
+| Dependencies | Between tasks | Between pieces of data |
+| Quality checks | Usually another task | Attached to the asset, and can block |
+| Backfills | By logical date and data interval | By asset partition |
+| Strength | Very widely used, many integrations | Lineage, testing, local development |
+| Typical trap | Heavy code at DAG parse time | Modelling every tiny step as an asset |
+
+Airflow words you'll be asked about: **DAG, operator, sensor, hook, XCom** (small messages between
+tasks, never datasets), **pool** and **catch-up**. A run's **logical date** identifies it and is not
+necessarily when it executes, so use it, and not "now", in your logic.
+
+**What drives cost.** Always-on scheduler, database and workers, and your time operating them. Managed
+versions trade that for a fee.
+
+| Use one when | Avoid one when |
+|---|---|
+| Several steps depend on each other | It is one job, and cron with an alert will do |
+| You need backfills and history | The process is a long-running service, like the collector |
+| People need to see what failed | You need sub-second reactions |
+
+Try Airflow if the ads name it. Its
+[quick start](https://airflow.apache.org/docs/apache-airflow/stable/start.html) runs without Docker.
+The Docker Compose version wants
+[at least 4 GB for Docker](https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html),
+which is a lot on a 16 GB laptop that also runs Spark.
+
+### Ingestion tools
+
+| Tool | Shape | Pick it for | Catch |
+|---|---|---|---|
+| Fivetran | Managed connectors | Standard SaaS and databases, little effort | Usage-based price grows with changed rows |
+| Airbyte | Connectors, self-hosted or cloud | Breadth, control | You operate it, and connector quality varies |
+| dlt | Python library | Custom APIs, schema evolution, state in code | You own the code |
+| Debezium | Log-based CDC | Database changes as events | Operating it, usually with Kafka |
+| Your own code | `ingest.py` | Unusual feeds, raw bytes | You build every retry and alert |
+
+Your collector is a fair case for custom code: the binary payload must be kept exactly as sent.
+
+**What interviewers ask.**
+
+<details><summary>Airflow or Dagster?</summary>
+
+Airflow for ubiquity and existing skills, Dagster for asset lineage and checks. The concepts carry
+across.
+</details>
+
+<details><summary>How do you stop bad data being published?</summary>
+
+Write, audit, publish: build somewhere unpublished, run blocking checks, then swap.
+</details>
+
+<details><summary>Build or buy a connector?</summary>
+
+Buy the commodity ones. Build when it's unusual, the price is wrong or fidelity matters. Count the
+maintenance.
+</details>
+
+### Project F: Guard an export with Dagster
+
+**Goal:** an export that can't publish bad data, and that you'd notice failing.
+
+**Start:**
+
+```sh
+uv venv --no-project --python 3.11 .venv-dagster
+uv pip install --python .venv-dagster/bin/python "dagster==1.13.34" "dagster-webserver==1.13.34" "duckdb==2.0.1"
+mkdir -p dagster-home
+printf 'telemetry:\n  enabled: false\n' > dagster-home/dagster.yaml
+export DAGSTER_HOME="$PWD/dagster-home"
+```
+
+`DAGSTER_HOME` is where run history and settings live, so repeat that `export` in each new terminal.
+
+Save as `lab_assets.py` in the lab folder:
+
+```python
+import os
+
+import dagster as dg
+import duckdb
+
+SOURCE = os.environ.get("SOURCE", "extracts/observations.parquet")
+
+
+@dg.asset
+def observations() -> dg.MaterializeResult:
+    rows = duckdb.execute(f"SELECT count(*) FROM '{SOURCE}'").fetchall()[0][0]
+    return dg.MaterializeResult(metadata={"rows": rows})
+
+
+@dg.asset_check(asset=observations, blocking=True)
+def covers_enough_hours() -> dg.AssetCheckResult:
+    hours = duckdb.execute(f"SELECT count(DISTINCT hour) FROM '{SOURCE}'").fetchall()[0][0]
+    needed = int(os.environ.get("MIN_HOURS", "3"))
+    return dg.AssetCheckResult(passed=hours >= needed, metadata={"hours": hours})
+
+
+@dg.asset(deps=[observations])
+def export() -> None:
+    duckdb.execute(f"COPY (SELECT * FROM '{SOURCE}') TO 'extracts/published.parquet' (FORMAT parquet)")
+
+
+defs = dg.Definitions(assets=[observations, export], asset_checks=[covers_enough_hours])
+```
+
+Run it, then make it fail:
+
+```sh
+.venv-dagster/bin/dagster asset materialize -f lab_assets.py --select '*'
+MIN_HOURS=24 .venv-dagster/bin/dagster asset materialize -f lab_assets.py --select '*'
+```
+
+The first succeeds. The second fails at the check and leaves `published.parquet` untouched. (This
+command prints a "superseded" warning and still works.) For the UI, run
+`.venv-dagster/bin/dagster dev -f lab_assets.py`.
+
+**Steps.**
+
+1. Split export into write, audit and publish, with an atomic rename.
+2. Add checks for unique keys, volume and freshness.
+3. Add a schedule, a concurrency limit of 1 and a failure alert.
+4. Partition by service date and backfill one day.
+5. Only then wrap the real `run.py export`, pointed at a test output with `--out`.
+
+**Break it:** the starter's check passes with 99% of the data in one hour, because it counts distinct
+hours. Write one that catches that.
+
+**Done when:** a bad input leaves the last good export in place and you get told about it.
+
+**What you can claim:** "I orchestrated an export in Dagster with blocking quality checks, scheduling
+and backfills."
+
+## 22. Streaming: Kafka
+
+**What it is.** A distributed, durable, append-only log. Producers append, and consumers read at
+their own pace and remember how far they got.
+
+```mermaid
+flowchart LR
+    P["Producer<br/>key = vehicle_id"] --> T0["Partition 0"]
+    P --> T1["Partition 1"]
+    P --> T2["Partition 2"]
+    T0 --> A["Consumer A"]
+    T1 --> A
+    T2 --> B["Consumer B"]
+```
+
+A and B are one consumer group, so each partition has one reader among them. A second group would
+independently read all three.
+
+**How it works inside.**
+
+- **Order** holds within a partition. The key chooses the partition.
+- **Parallelism** is capped by the partition count. A fourth consumer in a group of three partitions
+  sits idle. Adding partitions later changes where keys land.
+- **Durability** comes from replication. A leader takes writes and in-sync replicas copy them.
+  `acks=all` with `min.insync.replicas` is the usual safe setting.
+- **Offsets** record progress. Committing before processing can lose data, and committing after can
+  repeat it. It's `mark_processed` again.
+- **Retention** deletes by age or size, or **compaction** keeps the latest value per key.
+- **Transactions** give exactly-once within Kafka. An external sink still needs idempotent writes.
+- **A schema registry** stops a producer breaking consumers.
+- **Lag**, how far consumers are behind, is the number to alert on.
+
+**What drives cost.** Always-on brokers, partitions, replicated storage and, often largest in the
+cloud, network traffic between zones.
+
+| Use it when | Avoid it when |
+|---|---|
+| Several consumers need the same events | One batch job reads one source |
+| Seconds matter | Hourly is fine |
+| Producers and consumers must be decoupled | You need a job queue and nothing more |
+| Replayable events | Nobody can operate it |
+
+**How it compares.**
+
+| Tool | Role | Pick it for |
+|---|---|---|
+| Kafka | Transport and storage | The log |
+| Kinesis, Event Hubs, Pub/Sub | Managed transport | Staying inside one cloud |
+| Flink | Processing | Low latency, large state, complex event time |
+| Spark Structured Streaming | Processing | Micro-batch, if you already know Spark |
+| Kafka Streams | Processing library | JVM apps that only touch Kafka |
+
+Kafka moves and stores events, and Flink or Spark computes on them. Interviewers check that you know
+the difference.
+
+**What interviewers ask.**
+
+<details><summary>How do you guarantee order?</summary>
+
+Key by the entity, so it stays in one partition, with an idempotent producer so retries don't
+reorder. There is no useful global order without giving up parallelism.
+</details>
+
+<details><summary>Consumers are falling behind. What now?</summary>
+
+Is it input, slow processing or one hot partition? Batch the sink writes, add consumers up to the
+partition count, and fix the key if it's skewed.
+</details>
+
+<details><summary>How do you handle a message that can't be processed?</summary>
+
+Bounded retries, then a dead-letter topic with the error and an alert, then replay after the fix.
+</details>
+
+### Project G: Replay GPS through Kafka
+
+**Not run:** the image wasn't downloaded for this guide. The commands follow the
+[official quick start](https://kafka.apache.org/quickstart). The expected counts were measured from
+your files.
+
+**Goal:** lose nothing and double-count nothing when a consumer dies.
+
+**Start:** with Docker running, from the lab folder:
+
+```sh
+docker run -d --name wtb-kafka -p 127.0.0.1:9092:9092 apache/kafka:4.4.0
+docker exec wtb-kafka /opt/kafka/bin/kafka-topics.sh --create --topic positions \
+  --partitions 3 --bootstrap-server localhost:9092
+uv venv --no-project --python 3.11 .venv-kafka
+uv pip install --python .venv-kafka/bin/python confluent-kafka gtfs-realtime-bindings duckdb
+```
+
+**Steps.**
+
+1. Producer: decode the first 20 snapshots (sorted by name) in
+   `data/bronze/gtfs_vehiclepos/date=2026-12-16/hour=14/` and send one message per vehicle, keyed by
+   vehicle ID. Expect **2,142 messages**.
+2. Consumer: write to DuckDB, committing offsets after the write.
+3. Make `(vehicle_id, timestamp)` unique in the sink. Expect **2,025 rows**, because the feed repeats
+   positions that haven't changed.
+4. Kill the consumer halfway and restart it. Then replay from the earliest offset.
+5. Run two consumers and watch the partitions move. Find the lag with `kafka-consumer-groups.sh`.
+
+**Break it:** commit before writing, kill it, and count what you lost. When you finish, run
+`docker stop wtb-kafka`.
+
+**Done when:** it's 2,025 rows after a crash, a restart and a full replay.
+
+**What you can claim:** "I built a keyed Kafka replay with an idempotent consumer and tested crash
+recovery, on a single local broker."
+
+## 23. Cloud platform: storage, IAM and Terraform
+
+**Object storage inside.** A key-value store of immutable objects with very high durability.
+
+- A "folder" is only a shared key prefix.
+- There's no append and, on standard buckets, no cheap rename. That is one reason table formats have
+  logs.
+- You pay for storage, requests, retrieval and data leaving the region.
+- Colder tiers trade cheaper storage for retrieval fees and minimum durations.
+
+**IAM.** Every request is *who* (a principal) does *what* (an action) to *which* (a resource), under
+*which conditions*. The default is deny, and an explicit deny wins. Give jobs roles with temporary
+credentials rather than long-lived keys, and separate readers from writers.
+
+**Terraform.** You declare the end state. `plan` shows the difference and `apply` makes it.
+
+- **State** maps your code to real resources. It can contain secrets, so never commit it. Teams keep
+  it remote and locked.
+- **Drift** is reality changed by hand. The next plan shows it.
+- **Read every plan**, especially "destroy" and "replace".
+
+**What drives cost.** Forgotten always-on compute, NAT gateways, cross-zone and outbound traffic,
+logs kept forever, and lots of small-object requests.
+
+| Use Terraform when | Avoid it when |
+|---|---|
+| Resources must be reviewed and repeatable | A one-off experiment you'll delete today |
+| There are several environments | For the tables and data inside the warehouse (use dbt) |
+
+**The clouds, by the words in job ads.**
+
+| Idea | AWS | Azure | Google Cloud |
+|---|---|---|---|
+| Bucket | S3 bucket | Storage account and container | Cloud Storage bucket |
+| Identity for a job | IAM role | Managed identity | Service account |
+| Grouping | Account | Subscription and resource group | Project |
+| Serverless SQL on files | Athena | Fabric, Synapse serverless | BigQuery external tables |
+| Managed Airflow | MWAA | In Fabric | Cloud Composer |
+| Monitoring | CloudWatch | Azure Monitor | Cloud Monitoring |
+
+Learn one properly and translate.
+
+**What interviewers ask.**
+
+<details><summary>How should a pipeline authenticate to storage?</summary>
+
+A workload identity or role with temporary credentials, scoped to the prefix and actions it needs.
+</details>
+
+<details><summary>What is Terraform state and why does it matter?</summary>
+
+The map from code to real resources. Keep it remote, locked, encrypted and out of Git.
+</details>
+
+<details><summary>How would you reduce a storage bill?</summary>
+
+Measure by prefix and class, then compress, compact, expire, tier, and watch request and egress
+charges.
+</details>
+
+### Project H: A bucket as code
+
+**Not run:** this needs an account. AWS's [Free plan](https://aws.amazon.com/free/) gives new
+customers up to US$200 in credits. The account closes after 6 months or when credits run out,
+whichever is first.
+
+**Goal:** a landing bucket that is private, cheap and reproducible.
+
+**Start:** protect the root user with MFA and create a budget alert. Then
+[install Terraform](https://developer.hashicorp.com/terraform/install) and save this as
+`infra/main.tf` in the lab folder, outside the repo:
+
+```hcl
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws" }
+  }
+}
+
+provider "aws" {
+  region = "ap-southeast-2"
+}
+
+resource "aws_s3_bucket" "landing" {
+  bucket_prefix = "wtb-lab-"
+}
+
+resource "aws_s3_bucket_public_access_block" "landing" {
+  bucket                  = aws_s3_bucket.landing.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+```
+
+**Steps.**
+
+1. Read the plan line by line before applying it.
+2. Add a lifecycle rule to a colder class after 30 days.
+3. Add a writer role that can put objects only under `gtfs_realtime/`, and prove that it can't read.
+4. Upload one quiet hour and reconcile hashes against `metadata.json`.
+5. Change a setting in the console, then find the drift with `plan`.
+6. Review a destroy plan, confirm it names only lab resources, then tear it down.
+
+**Break it:** your `metadata.json` files are about 1 KB. Will the lifecycle rule move them?
+
+<details><summary>Answer</summary>
+
+Not by default. Objects
+[under 128 KB don't transition](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-transition-general-considerations.html),
+and the request fees would outweigh the savings. Bundle small files instead.
+</details>
+
+**Done when:** it can be created from nothing and torn down, and the writer fails every action it
+shouldn't have.
+
+**What you can claim:** "I provisioned private object storage with least-privilege access in
+Terraform, in a personal account."
+
+## Which tool would you choose?
+
+Give a pick, a reason and what would change your mind. Then open the answer.
+
+<details><summary>1. A startup has Postgres, Stripe and two analysts who know SQL, and wants daily dashboards.</summary>
+
+A warehouse (Snowflake or BigQuery), managed connectors and dbt, scheduled simply. No Spark, no Kafka.
+*Changes it:* a tiny budget or tiny data, where DuckDB or plain Postgres may do.
+</details>
+
+<details><summary>2. A team lands 5 TB of sensor files a day and needs heavy Python processing and model training.</summary>
+
+A lakehouse: object storage, Delta or Iceberg, Spark on Databricks or similar, and an orchestrator.
+*Changes it:* if it aggregates down to little after the first step, a warehouse could serve the rest.
+</details>
+
+<details><summary>3. Card payments must be scored for fraud within 2 seconds, and analysts also study the history.</summary>
+
+Kafka or a managed log, a stream processor and a low-latency store for scoring. Land the same events
+in a warehouse or lakehouse for history. *Changes it:* if scoring can be a synchronous API call,
+streaming may only be needed for the features.
+</details>
+
+<details><summary>4. A 20 GB daily file needs cleaning and aggregating, and one engineer owns it.</summary>
+
+DuckDB or Polars on one machine, Parquet out, with cron or a small orchestrator and an alert.
+*Changes it:* many consumers, governance needs or 50 times the volume.
+</details>
+
+<details><summary>5. This project, for real: an always-fresh public map on a small budget.</summary>
+
+A small supervised collector, object storage, DuckDB or single-node transforms, an orchestrator with
+checks, and a small serving database. Not Snowflake or a cluster. *Changes it:* the goal of learning
+Spark and Snowflake, which is a valid reason here, as long as you can say that it's the reason.
 </details>
 
 ---
