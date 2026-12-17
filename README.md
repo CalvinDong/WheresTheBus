@@ -22,6 +22,12 @@ TfNSW APIs ──Python──▶ Data lake Bronze (raw .zip/.pb, unchanged)
 | `api/`       | .NET Web API                               | Prototype |
 | `web/`       | React + TypeScript map                     | Prototype |
 
+## Documentation
+
+- [Architecture](docs/architecture.md): how it works, a real trip traced end to end, data dictionary
+- [Data engineering concepts](docs/data-engineering-concepts.md): what this repo teaches, with exercises, and what it doesn't
+- [Learning plan](docs/learning-plan.md): known problems in the real data, and what to build next
+
 # Ingestion
 
 Python 3.10+. Commands below run from the repository root.
@@ -43,7 +49,7 @@ python ingestion/ingest.py realtime     # trip updates (stop-level delays)
 python ingestion/ingest.py vehiclepos   # vehicle GPS positions
 
 # Optional continuous collection; Ctrl+C stops it.
-python ingestion/ingest.py realtime --interval 60
+python ingestion/ingest.py realtime --interval 30
 
 # Tests
 (cd ingestion && python -m unittest discover -s tests)
@@ -54,8 +60,10 @@ and enable access to **Public Transport - Timetables - For Realtime** and
 **Public Transport - Realtime Trip Update** and
 **Public Transport - Realtime Vehicle Positions**. The client uses `Authorization: apikey <key>`.
 Check your application's rate limits before choosing a polling interval.
-The static feed should usually run once daily via a scheduler; realtime and vehiclepos
-can run every minute while collecting history. Each command also works as a one-shot scheduled job.
+The static feed should usually run once daily via a scheduler. While collecting history,
+poll realtime every 30 seconds if your limits allow: at 60 seconds far more arrivals are
+forecasts rather than observations. At 30 seconds, all feeds together write about 12 GB/day.
+Each command also works as a one-shot scheduled job.
 
 ## Output
 
@@ -81,7 +89,7 @@ flat GTFS tables (including `shapes.txt`), but may contain operator ZIPs; this s
 It checks ZIP structure, not full GTFS table semantics or nested archive integrity.
 
 `--json` adds a readable protobuf decoding. It is off by default because it is
-much larger than `feed.pb`; Silver should decode the protobuf directly. The JSON is retaining trip-level cancellations,
+much larger than `feed.pb`; Silver decodes the protobuf directly. The JSON is retaining trip-level cancellations,
 deleted entities, stop updates, and optional-field presence. Protobuf JSON represents
 64-bit integers (including timestamps) as strings; absent fields remain absent.
 A missing delay is different from an explicit zero delay.
@@ -92,7 +100,7 @@ last as the completion marker. Downloads stream to disk. HTTP 429/transient serv
 errors and connection failures get bounded retries and backoff; read failures during
 streaming fail the run. An interrupted/invalid snapshot can leave diagnostic payloads
 without a manifest. Errors exit nonzero; a scheduler can retry or alert. Polling also
-stops on failure rather than silently losing observations.
+exits on failure, so nothing more is collected until it is restarted.
 
 Every successful poll has its own snapshot ID, even when the source bytes repeat.
 This preserves collection history; use the SHA-256 for downstream content deduplication.
@@ -125,16 +133,15 @@ and only trip updates (not vehicle positions) are generated.
 
 ## What comes next
 
-Ingestion does not cover the Silver transformation or Azure deployment.
-Next, extract static operator tables and turn realtime entities into typed Parquet
-observations, then join using feed/operator identity, trip, service date, and stop
-sequence. Keep GTFS service-day times beyond 24:00 and Australia/Sydney timezone
-rules in mind. Do not substitute collection date for a missing service date.
+Ingestion only collects raw snapshots. [Pipelines](#pipelines-pyspark--delta-lake)
+turn them into typed Silver tables, inferred arrivals and Gold delay statistics.
+Scheduling, data quality checks and cloud deployment are not built yet; see the
+[learning plan](docs/learning-plan.md) for the order to tackle them in.
 
 Trip updates contain predictions and reported delays. They do **not** establish
-actual bus arrivals on their own. Preserve repeated predictions, cancellations,
-and skipped stops before defining a reliability metric. No arrival matching or
-on-time percentages are calculated here.
+actual bus arrivals on their own: arrivals are inferred, and many are last
+predictions rather than observations. Do not substitute collection date for a
+missing service date. On-time percentages are not calculated.
 
 ## Checks
 
@@ -179,10 +186,19 @@ python pipelines/run.py geojson --route 370 --out route-370.geojson [--day-type 
 python pipelines/run.py all --landing data/bronze/gtfs_static \
   --landing data/synthetic/run=<id>/bronze --lake data/lakehouse_synthetic
 
-(cd pipelines && python -m unittest discover -s tests)   # ~6 min, starts local Spark
+(cd pipelines && python -m unittest discover -s tests)   # 6-15 min, starts local Spark
 ```
 
-Every step processes only what is new, so re-running is safe and cheap.
+Steps skip work they have already finished, so re-running is safe. Some costs still grow
+with history: Bronze lists every snapshot, and `segment_delay` is fully re-aggregated.
+`all` does not update the app's database; run `export` afterwards.
+
+Known limitations (details in the [learning plan](docs/learning-plan.md#what-the-real-data-revealed)):
+
+- Silver runs out of memory on real backlogs with the default 4 GB driver and 120-payload chunks.
+- One unsupported static bundle blocks every later run.
+- If you rebuild Silver, delete Gold's tables too, or Gold will skip data.
+- `geojson` can draw an outdated route shape when there are several timetable versions.
 
 ## Tables (`data/lakehouse/<layer>/<table>`, Delta format)
 
@@ -223,8 +239,9 @@ payloads for any registered snapshot that lacks one (not just this run's), Silve
 deletes a chunk's partial rows before re-appending, and `trip_stop_arrivals` recounts
 `report_count` from `stop_time_updates` instead of adding to it.
 
-With 60 s polling, a `last_prediction` arrival can be up to one poll stale, so part of
-a stretch's delay can show up on the next stretch (about 30 s on synthetic hotspots).
+A `last_prediction` arrival is as stale as the gap to the next poll, so part of a
+stretch's delay can show up on the next stretch (about 30 s on synthetic hotspots with
+60 s polling). After a gap in collection, predictions up to 180 s ahead count as arrivals.
 Static bundles with nested operator ZIPs are rejected.
 
 ## Gold tables
@@ -244,7 +261,9 @@ stretches near it.
 
 Medians and percentiles use `percentile_approx` (exact on small groups; the lower
 middle value for an even count). Expect few samples per stretch until weeks of data
-are collected, and note the last-prediction lag described above.
+are collected, and note the last-prediction lag described above. Timetables are mostly
+rounded to whole minutes, so short stretches scheduled at 0 seconds show all their travel
+time as delay and tend to top the hotspot ranking. Public holidays count as weekdays.
 
 # Web app prototype (.NET API + React map)
 
